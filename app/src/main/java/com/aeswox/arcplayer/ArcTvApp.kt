@@ -244,6 +244,7 @@ internal fun ArcTvApp(
         AnimatedContent(targetState = playback, contentKey = { it?.video?.id ?: "browse" },
             transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "TV playback") { current ->
             if (current != null) {
+                BackHandler { playback = null }
                 HeroVideoPlayerScreen(
                     playback = current, prefsStore = prefs, sharedTransitionScope = sharedScope,
                     animatedVisibilityScope = this,
@@ -261,7 +262,6 @@ internal fun ArcTvApp(
                     restoreOrientation = if (television) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                         else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
                 )
-                BackHandler { playback = null }
             } else {
                 Box(Modifier.fillMaxSize().background(TvColors.Background)) {
                     val selected = shelf.resolved.firstOrNull { it.group.key == titleKey }

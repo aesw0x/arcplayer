@@ -48,6 +48,7 @@ data class VideoLandscapeMorphSession(
     val isClosing: Boolean = false,
     val startFromOpen: Boolean = false,
     val expectPortraitOnClose: Boolean = true,
+    val startFromLandscape: Boolean = true,
 )
 
 private data class VideoMorphVisualState(
@@ -252,7 +253,7 @@ fun VideoLandscapeMorphOverlay(
                         anchorCenter = Offset(latestFullW * 0.5f, latestFullH * 0.5f)
                         anchorLocalW = latestLandscapeW
                         anchorLocalH = latestLandscapeH
-                        anchorRotationDeg = latestDestRot
+                        anchorRotationDeg = if (session.startFromLandscape) latestDestRot else 0f
                         anchorCornerPx = 0f
                         anchorOpenFactor = 1f
                         anchorScrimAlpha = 1f
@@ -266,7 +267,7 @@ fun VideoLandscapeMorphOverlay(
                     anchorLocalW = latestLandscapeW
                     anchorLocalH = latestLandscapeH
                     anchorCornerPx = 0f
-                    anchorRotationDeg = latestDestRot
+                    anchorRotationDeg = if (session.startFromLandscape) latestDestRot else 0f
                     anchorOpenFactor = 1f
                     anchorScrimAlpha = 1f
                 } else {

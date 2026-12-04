@@ -8,6 +8,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -21,6 +22,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -54,7 +57,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
 @Composable
 private fun rememberReducedMotion(): Boolean {
@@ -164,48 +166,78 @@ fun FrostedMagneticSlider(
             }
             .pointerInput(lastIndex, reduceMotion) {
                 val thumbRadiusPx = ThumbSize.toPx() / 2f
-                val travelPx = (size.width - thumbRadiusPx * 2f).coerceAtLeast(0f)
+                val touchSlop = viewConfiguration.touchSlop
 
                 fun ratioAt(x: Float): Float {
+                    val travelPx = (size.width - thumbRadiusPx * 2f).coerceAtLeast(0f)
                     if (travelPx <= 0f) return dragRatio
                     return ((x - thumbRadiusPx) / travelPx).coerceIn(0f, 1f)
                 }
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    snapJob?.cancel()
-                    isDragging = true
-                    dragRatio = ratioAt(down.position.x)
-                    down.consume()
+                    val downX = down.position.x
+                    val downY = down.position.y
+                    var horizontalDragStarted = false
+                    var cancelledByVerticalScroll = false
 
                     try {
                         while (true) {
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull { it.id == down.id }
                                 ?: break
-                            if (!change.pressed) break
-                            dragRatio = ratioAt(change.position.x)
-                            change.consume()
+                            if (!change.pressed) {
+                                if (horizontalDragStarted) {
+                                    change.consume()
+                                }
+                                break
+                            }
+                            if (change.isConsumed) {
+                                cancelledByVerticalScroll = true
+                                break
+                            }
+                            val dx = change.position.x - downX
+                            val dy = change.position.y - downY
+                            if (!horizontalDragStarted) {
+                                if (abs(dy) > touchSlop && abs(dy) > abs(dx)) {
+                                    cancelledByVerticalScroll = true
+                                    break
+                                }
+                                if (abs(dx) > touchSlop) {
+                                    horizontalDragStarted = true
+                                    snapJob?.cancel()
+                                    isDragging = true
+                                    dragRatio = ratioAt(change.position.x)
+                                    change.consume()
+                                }
+                            } else {
+                                dragRatio = ratioAt(change.position.x)
+                                change.consume()
+                            }
                         }
                     } finally {
-                        val releaseRatio = dragRatio
-                        val nextValue = (releaseRatio * lastIndex).roundToInt().coerceIn(0, lastIndex)
-                        latestOnValueChange(nextValue)
-                        snapJob = scope.launch {
-                            ratio.snapTo(releaseRatio)
-                            isDragging = false
-                            val target = nextValue.toFloat() / lastIndex.toFloat()
-                            if (reduceMotion) {
-                                ratio.snapTo(target)
-                            } else {
-                                ratio.animateTo(
-                                    targetValue = target,
-                                    animationSpec = tween(
-                                        durationMillis = SnapDurationMillis,
-                                        easing = SnapEasing,
-                                    ),
-                                )
+                        if (!cancelledByVerticalScroll) {
+                            val releaseRatio = if (horizontalDragStarted) dragRatio else ratioAt(downX)
+                            val nextValue = (releaseRatio * lastIndex).roundToInt().coerceIn(0, lastIndex)
+                            latestOnValueChange(nextValue)
+                            snapJob = scope.launch {
+                                ratio.snapTo(releaseRatio)
+                                isDragging = false
+                                val target = nextValue.toFloat() / lastIndex.toFloat()
+                                if (reduceMotion) {
+                                    ratio.snapTo(target)
+                                } else {
+                                    ratio.animateTo(
+                                        targetValue = target,
+                                        animationSpec = tween(
+                                            durationMillis = SnapDurationMillis,
+                                            easing = SnapEasing,
+                                        ),
+                                    )
+                                }
                             }
+                        } else if (isDragging) {
+                            isDragging = false
                         }
                     }
                 }
@@ -294,7 +326,8 @@ fun FrostedMagneticSlider(
                     scaleX = thumbScale
                     scaleY = thumbScale
                 }
-                .background(thumbColor, CircleShape),
+                .background(thumbColor, CircleShape)
+                .border(1.dp, fillColor.copy(alpha = 0.25f), CircleShape),
         )
     }
 }

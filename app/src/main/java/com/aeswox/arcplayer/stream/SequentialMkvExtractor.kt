@@ -86,9 +86,10 @@ internal class ClusterScanningSeekMap(
                 if (readableEnd <= 64L) return@use null
 
                 val header = ensureHeaderScanned(raf, readableEnd)
+                    ?: return@use null
                 val firstCluster = header.firstClusterOffset
                 if (firstCluster < 0L || readableEnd <= firstCluster + 16L) {
-                    return@use ClusterHit(byteOffset = firstCluster.coerceAtLeast(0L), timeUs = 0L)
+                    return@use null
                 }
 
                 if (clampedTargetUs <= 0L) {
@@ -117,13 +118,10 @@ internal class ClusterScanningSeekMap(
         }
     }
 
-    private fun ensureHeaderScanned(raf: RandomAccessFile, readableEnd: Long): MkvHeaderScan {
+    private fun ensureHeaderScanned(raf: RandomAccessFile, readableEnd: Long): MkvHeaderScan? {
         cachedHeader?.let { return it }
-        val headSize = minOf(HEADER_SCAN_BYTES, readableEnd).toInt()
-        val buf = ByteArray(headSize)
-        raf.seek(0L)
-        raf.readFully(buf)
-        val parsed = parseMkvHeaderInfo(buf, headSize)
+        val scanLimit = minOf(MAX_HEADER_SCAN_BYTES, readableEnd)
+        val parsed = scanMkvHeaderUntilCluster(raf, scanLimit) ?: return null
         cachedHeader = parsed
         return parsed
     }
@@ -226,7 +224,7 @@ internal class ClusterScanningSeekMap(
     }
 
     companion object {
-        private const val HEADER_SCAN_BYTES = 256L * 1024L
+        private const val MAX_HEADER_SCAN_BYTES = 16L * 1024L * 1024L
         private const val INITIAL_SCAN_RADIUS = 2L * 1024L * 1024L
         private const val REFINE_SCAN_RADIUS = 1L * 1024L * 1024L
         private const val FALLBACK_SCAN_RADIUS = 6L * 1024L * 1024L
@@ -257,6 +255,59 @@ private class EbmlElement(
     val isUnknownSize: Boolean,
     val dataStart: Int,
 )
+
+internal fun scanMkvHeaderUntilCluster(raf: RandomAccessFile, readableLimit: Long): MkvHeaderScan? {
+    if (readableLimit < 16L) return null
+    val headerBuf = ByteArray(32)
+    fun readElementAt(offset: Long): Pair<EbmlElement, Long>? {
+        val avail = (readableLimit - offset).toInt().coerceAtMost(headerBuf.size)
+        if (avail < 2) return null
+        raf.seek(offset)
+        raf.readFully(headerBuf, 0, avail)
+        val elem = readEbmlElement(headerBuf, 0, avail) ?: return null
+        return elem to (offset + elem.dataStart)
+    }
+
+    var timecodeScaleNs = DEFAULT_TIMECODE_SCALE_NS
+    val (ebml, ebmlDataStart) = readElementAt(0L) ?: return null
+    if (ebml.id != EBML_HEADER_ID || ebml.isUnknownSize) return null
+
+    val segmentOffset = ebmlDataStart + ebml.size
+    if (segmentOffset >= readableLimit) return null
+    val (segment, segmentDataStart) = readElementAt(segmentOffset) ?: return null
+    if (segment.id != SEGMENT_ID) return null
+
+    var pos = segmentDataStart
+    while (pos < readableLimit) {
+        val (child, childDataStart) = readElementAt(pos) ?: return null
+        when (child.id) {
+            INFO_ID -> {
+                if (!child.isUnknownSize && child.size in 1L..262_144L && childDataStart + child.size <= readableLimit) {
+                    val infoBytes = ByteArray(child.size.toInt())
+                    raf.seek(childDataStart)
+                    raf.readFully(infoBytes)
+                    var infoPos = 0
+                    while (infoPos < infoBytes.size) {
+                        val infoChild = readEbmlElement(infoBytes, infoPos, infoBytes.size) ?: break
+                        if (infoChild.id == TIMECODE_SCALE_ID && infoChild.size in 1L..8L) {
+                            val scale = readEbmlUInt(infoBytes, infoChild.dataStart, infoChild.size.toInt())
+                            if (scale > 0L) timecodeScaleNs = scale
+                        }
+                        val nextInfo = elementEnd(infoChild, infoBytes.size)
+                        if (nextInfo <= infoPos) break
+                        infoPos = nextInfo
+                    }
+                }
+            }
+            CLUSTER_ID -> return MkvHeaderScan(pos, timecodeScaleNs)
+        }
+        if (child.isUnknownSize || child.size < 0L) return null
+        val next = childDataStart + child.size
+        if (next <= pos) return null
+        pos = next
+    }
+    return null
+}
 
 internal fun parseMkvHeaderInfo(head: ByteArray, limit: Int = head.size): MkvHeaderScan {
     var timecodeScaleNs = DEFAULT_TIMECODE_SCALE_NS

@@ -508,14 +508,19 @@ private class StreamGate(private val capacity: Int) {
 
     /** null when the cap is already spent on other films; otherwise a source that frees its slot on close. */
     fun admit(id: String, source: ByteSource): ByteSource? {
-        if (!current.containsKey(id) && current.size >= capacity) {
-            // Refused means nobody will ever read this handle, and a descriptor left open per refused
-            // request is a leak that outlives the connection that caused it.
-            runCatching { source.close() }
-            return null
+        val held: ByteSource
+        val displaced: ByteSource?
+        synchronized(current) {
+            if (!current.containsKey(id) && current.size >= capacity) {
+                // Refused means nobody will ever read this handle, and a descriptor left open per refused
+                // request is a leak that outlives the connection that caused it.
+                runCatching { source.close() }
+                return null
+            }
+            held = guard(id, source)
+            displaced = current.put(id, held)
         }
-        val held = guard(id, source)
-        current.put(id, held)?.close()
+        displaced?.close()
         return held
     }
 

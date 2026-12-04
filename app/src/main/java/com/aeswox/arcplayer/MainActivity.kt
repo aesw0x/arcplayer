@@ -2495,6 +2495,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
         val isClosing: Boolean = false,
         val startFromOpen: Boolean = false,
         val expectPortraitOnClose: Boolean = true,
+        val startFromLandscape: Boolean = true,
     )
 
     var continueMorph by remember { mutableStateOf<ContinueMorphSession?>(null) }
@@ -2753,8 +2754,11 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
     val installUpdate: () -> Unit = {
         // Bytes first, permission second: one tap always does something, and asking for a setting before
         // there is a file to install only spends a trip to the system screens.
-        if (updateManager.install()) updateDismissed = true
-        else runCatching { context.startActivity(updateManager.installPermissionRequest()) }
+        if (updateManager.install()) {
+            updateDismissed = true
+        } else if (!updateManager.canInstallPackages()) {
+            runCatching { context.startActivity(updateManager.installPermissionRequest()) }
+        }
     }
 
     // Same reasoning one layer down: the shelf written down by the last read is lifted off the disk
@@ -2928,8 +2932,13 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
     fun dismissPlayback() {
         val morph = continueMorph
         if (morph != null) {
+            val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             setWindowRotationAnimation(WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT)
-            continueMorph = morph.copy(isClosing = true, startFromOpen = true)
+            continueMorph = morph.copy(
+                isClosing = true,
+                startFromOpen = true,
+                startFromLandscape = isLandscape,
+            )
         }
         activePlayback = null
     }
@@ -2985,6 +2994,17 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
     BackHandler(enabled = activePlayback != null) {
         android.util.Log.i("ArcPlayer", "player closed: back")
         dismissPlayback()
+    }
+
+    BackHandler(enabled = activePlayback == null && continueMorph != null) {
+        context.findActivity()?.let { act ->
+            setWindowRotationAnimation(WindowManager.LayoutParams.ROTATION_ANIMATION_ROTATE)
+            act.window?.let { win ->
+                WindowInsetsControllerCompat(win, win.decorView).show(WindowInsetsCompat.Type.systemBars())
+            }
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        continueMorph = null
     }
 
     BackHandler(enabled = activePlayback == null && isSearchExpanded) {
@@ -3242,17 +3262,6 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                         library.folders.filter { it.title.contains(searchQuery.trim(), ignoreCase = true) }
                     }
                 }
-                val sortedFilteredAllVideos = remember(library.videos, searchQuery, prefsStore.sortOrder) {
-                    val base = if (searchQuery.isBlank()) {
-                        library.videos
-                    } else {
-                        library.videos.filter {
-                            it.title.contains(searchQuery.trim(), ignoreCase = true) ||
-                                it.folderName.contains(searchQuery.trim(), ignoreCase = true)
-                        }
-                    }
-                    sortVideos(base, prefsStore.sortOrder)
-                }
                 AnimatedContent(
                     targetState = showingBrowser,
                     transitionSpec = {
@@ -3297,8 +3306,8 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                 continueMorph = ContinueMorphSession(
                                     playback = built,
                                     origin = origin,
-                                    artUrl = null,
-                                    localVideo = video,
+                                    artUrl = origin.keptArtUrl,
+                                    localVideo = if (origin.preferWorkSlot) null else video,
                                     sessionId = nextContinueMorphSessionId++,
                                     expectPortraitOnClose = context.resources.configuration.screenWidthDp < 600,
                                 )
@@ -3466,6 +3475,17 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                 }
 
                                 LibraryPage.VIDEOS -> {
+                                    val sortedFilteredAllVideos = remember(library.videos, searchQuery, prefsStore.sortOrder) {
+                                        val base = if (searchQuery.isBlank()) {
+                                            library.videos
+                                        } else {
+                                            library.videos.filter {
+                                                it.title.contains(searchQuery.trim(), ignoreCase = true) ||
+                                                    it.folderName.contains(searchQuery.trim(), ignoreCase = true)
+                                            }
+                                        }
+                                        sortVideos(base, prefsStore.sortOrder)
+                                    }
                                     VideoGridContent(
                                         videos = sortedFilteredAllVideos,
                                         columns = prefsStore.gridColumns,
@@ -3831,6 +3851,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                     isClosing = session.isClosing,
                                     startFromOpen = session.startFromOpen,
                                     expectPortraitOnClose = session.expectPortraitOnClose,
+                                    startFromLandscape = session.startFromLandscape,
                                 ),
                                 artworkSlot = artworkSlot,
                                 onRequestLandscape = {
@@ -3865,7 +3886,8 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                 }
 
                     AnimatedVisibility(
-                        visible = showingBrowser && !showingTelegramSetup && showScrollToTopButton,
+                        visible = showingBrowser && !showingTelegramSetup && showScrollToTopButton &&
+                            !detailsVisible && allPersonHeroSessions.isEmpty() && continueMorph == null,
                         enter = fadeIn(tween(180)) + scaleIn(
                             initialScale = 0.72f,
                             animationSpec = spring(
@@ -3944,7 +3966,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                     updateOffer?.let { offered ->
                         UpdateCard(
                             visible = !updateDismissed && !showingBrowser && !showingTelegramSetup &&
-                                !detailsVisible,
+                                !detailsVisible && allPersonHeroSessions.isEmpty(),
                             release = offered,
                             download = updateDownload,
                             hazeState = jellyHazeState,
@@ -4066,53 +4088,6 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
                                 text = if (isFav) "Remove from Favorites" else "Add to Favorites",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-
-                    prefsStore.playlists.keys.forEach { plName ->
-                        Surface(
-                            onClick = {
-                                prefsStore.addVideoToPlaylist(plName, targetVideo.id)
-                                longPressedVideo = null
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            color = OneUiPillSelected.copy(alpha = 0.4f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = "Add to \u201C$plName\u201D",
-                                fontSize = 14.sp,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)
-                            )
-                        }
-                    }
-
-                    Surface(
-                        onClick = {
-                            pendingPlaylistVideoId = targetVideo.id
-                            newPlaylistNameInput = ""
-                            longPressedVideo = null
-                            showCreatePlaylistDialog = true
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        color = OneUiPillSelected.copy(alpha = 0.6f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = "New Playlist...",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium
                             )
@@ -5643,13 +5618,15 @@ private fun InPlaceHeroOverlay(
                 onBeginDismiss()
             }
         } catch (_: CancellationException) {
-            if (reduceMotion) {
-                progressAnim.snapTo(1f)
-            } else {
-                progressAnim.animateTo(
-                    targetValue = 1f,
-                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 340f),
-                )
+            withContext(NonCancellable) {
+                if (reduceMotion) {
+                    progressAnim.snapTo(1f)
+                } else {
+                    progressAnim.animateTo(
+                        targetValue = 1f,
+                        animationSpec = spring(dampingRatio = 0.85f, stiffness = 340f),
+                    )
+                }
             }
         }
     }
@@ -10933,10 +10910,11 @@ internal fun HeroVideoPlayerScreen(
     val shelfSource = remember(video.id, playback.cloudSources) {
         playback.cloudSources.firstOrNull { it.stableId == video.id }
     }
+    val initialCloudSource = shelfSource
     // A card opened off the manifest carries the file number Telegram's *last* session handed out. The
     // open below asks for this message again and publishes the answer here, so the window pump, the
     // seek and the progress readouts all aim at the number this client is listening for.
-    var cloudSource by remember(video.id) { mutableStateOf(shelfSource) }
+    var cloudSource by remember(video.id) { mutableStateOf(initialCloudSource) }
 
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -11227,7 +11205,7 @@ internal fun HeroVideoPlayerScreen(
         // because it is read at launch and this open can beat it — and on a plane, the fall-through has no
         // answer at all. A copy still arriving is deliberately not taken through here: half a file read
         // straight off the disk has no way to ask for the rest, which is the whole job of the window.
-        val keptHandle = cloudSource?.let { source ->
+        val keptHandle = initialCloudSource?.let { source ->
             cloudRepository?.let { repository ->
                 repository.restoreLedger()
                 repository.downloadedHandleFor(source)
@@ -11430,7 +11408,7 @@ internal fun HeroVideoPlayerScreen(
                         CloudWindowPlanner.LOW_WATER_BYTES,
                         (source.sizeBytes - targetBytes).coerceAtLeast(0L)
                     )
-                    val cached = repository.readablePrefixBytes(source)
+                    val cached = repository.refreshSequentialPrefix(source)
                     if (cached >= targetBytes + roomAhead || (source.sizeBytes > 0L && cached >= source.sizeBytes)) {
                         return@gate true
                     }
@@ -11442,9 +11420,15 @@ internal fun HeroVideoPlayerScreen(
                     gestureHudText = "Caching sequentially — seekable up to ${formatDuration(cachedMs)} so far"
                     // Poll gently instead of issuing CancelDownloadFile/redirect on CDN sequential streams.
                     delay(1_000L)
-                    val refreshed = repository.readablePrefixBytes(source)
-                    return@gate refreshed >= targetBytes + roomAhead ||
+                    val refreshed = repository.refreshSequentialPrefix(source)
+                    val ready = refreshed >= targetBytes + roomAhead ||
                         (source.sizeBytes > 0L && refreshed >= source.sizeBytes)
+                    if (!ready) {
+                        gestureHudText = "Caching sequentially — seekable up to ${formatDuration(
+                            if (source.sizeBytes > 0L) (durationMs * refreshed / source.sizeBytes).coerceIn(0L, durationMs) else 0L
+                        )} so far"
+                    }
+                    return@gate ready
                 }
                 val bytes = repository.awaitByteOffsetForSeek(source, positionMs, durationMs)
                 val arrived = repository.awaitBytesForSeek(source, bytes)
@@ -11668,7 +11652,7 @@ internal fun HeroVideoPlayerScreen(
      * reports instead the two facts a viewer can judge: how much of the film is on the device, and how
      * fast that number is climbing.
      */
-    LaunchedEffect(engine.isSeekWaiting, engine.isBuffering, isWaitingForFirstFrame, cloudSource?.fileId, cloudRepository) {
+    LaunchedEffect(engine, engine.isSeekWaiting, engine.isBuffering, isWaitingForFirstFrame, cloudSource?.fileId, cloudRepository) {
         val source = cloudSource
         val repository = cloudRepository
         val waiting = engine.isSeekWaiting || engine.isBuffering || isWaitingForFirstFrame
@@ -12080,7 +12064,7 @@ internal fun HeroVideoPlayerScreen(
      * and a loop that captured the timings at the moment it started would keep offering the card at
      * twenty seconds from the end for the whole of an episode whose credits it has just learned about.
      */
-    LaunchedEffect(video.id, declinedPartId, nextVideo?.id, partTimings) {
+    LaunchedEffect(engine, video.id, declinedPartId, nextVideo?.id, partTimings) {
         nextUpEarly = false
         if (nextVideo == null || declinedPartId == video.id) return@LaunchedEffect
         while (true) {
@@ -12163,7 +12147,7 @@ internal fun HeroVideoPlayerScreen(
                                 pendingSingleTapJob?.cancel()
                                 multiTapSeconds += stepSec
                                 AppHaptics.tick()
-                                engine.seekByDelta(-stepMs)
+                                latestEngine.seekByDelta(-stepMs)
                                 gestureHudText = "-${multiTapSeconds}s"
                                 multiTapResetJob = coroutineScope.launch {
                                     delay(650L)
@@ -12180,7 +12164,7 @@ internal fun HeroVideoPlayerScreen(
                                 pendingSingleTapJob?.cancel()
                                 multiTapSeconds += stepSec
                                 AppHaptics.tick()
-                                engine.seekByDelta(stepMs)
+                                latestEngine.seekByDelta(stepMs)
                                 gestureHudText = "+${multiTapSeconds}s"
                                 multiTapResetJob = coroutineScope.launch {
                                     delay(650L)
@@ -12221,7 +12205,7 @@ internal fun HeroVideoPlayerScreen(
                                         multiTapSide = FastSeekSide.LEFT
                                         multiTapSeconds = stepSec
                                         AppHaptics.tick()
-                                        engine.seekByDelta(-stepMs)
+                                        latestEngine.seekByDelta(-stepMs)
                                         gestureHudText = "-${stepSec}s"
                                         multiTapResetJob = coroutineScope.launch {
                                             delay(650L)
@@ -12233,7 +12217,7 @@ internal fun HeroVideoPlayerScreen(
                                         multiTapSide = FastSeekSide.RIGHT
                                         multiTapSeconds = stepSec
                                         AppHaptics.tick()
-                                        engine.seekByDelta(stepMs)
+                                        latestEngine.seekByDelta(stepMs)
                                         gestureHudText = "+${stepSec}s"
                                         multiTapResetJob = coroutineScope.launch {
                                             delay(650L)
@@ -12247,7 +12231,7 @@ internal fun HeroVideoPlayerScreen(
                                         // a viewer who taps the middle of the picture is asking to stop the
                                         // film, not to change how big it is drawn.
                                         AppHaptics.click()
-                                        engine.togglePlayPause()
+                                        latestEngine.togglePlayPause()
                                     }
                                 }
                             }
@@ -12297,7 +12281,7 @@ internal fun HeroVideoPlayerScreen(
                     var mode = ActiveGestureMode.NONE
                     var totalDx = 0f
                     var totalDy = 0f
-                    var seekStartMs = engine.currentPositionMs
+                    var seekStartMs = latestEngine.currentPositionMs
                     var seekPreviewMs = seekStartMs
 
                     do {
@@ -12329,7 +12313,7 @@ internal fun HeroVideoPlayerScreen(
                             if (mode == ActiveGestureMode.NONE) {
                                 if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
                                     mode = if (abs(totalDx) > abs(totalDy) * 1.25f) {
-                                        seekStartMs = engine.currentPositionMs
+                                        seekStartMs = latestEngine.currentPositionMs
                                         ActiveGestureMode.HORIZONTAL_SEEK
                                     } else if (showControls &&
                                         (startY < topControlsHeight || startY > screenH - bottomControlsHeight)
@@ -12380,13 +12364,13 @@ internal fun HeroVideoPlayerScreen(
                                     if (pctInt <= 100) {
                                         val targetStreamVol = ((pctInt / 100f) * maxSystemVolume).roundToInt().coerceIn(0, maxSystemVolume)
                                         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetStreamVol, 0)
-                                        engine.setSoftwareBoost(100)
+                                        latestEngine.setSoftwareBoost(100)
                                         isBoostGauge = false
                                         gestureGaugeFraction = pctInt / 100f
                                         gestureHudText = "Volume $pctInt%"
                                     } else {
                                         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxSystemVolume, 0)
-                                        engine.setSoftwareBoost(pctInt)
+                                        latestEngine.setSoftwareBoost(pctInt)
                                         isBoostGauge = true
                                         gestureGaugeFraction = (pctInt - 100) / 100f
                                         gestureHudText = "Boost $pctInt%"
@@ -12396,7 +12380,7 @@ internal fun HeroVideoPlayerScreen(
                                 ActiveGestureMode.HORIZONTAL_SEEK -> {
                                     change.consume()
                                     val deltaSeekMs = ((totalDx / screenW) * 90_000f).toLong()
-                                    seekPreviewMs = (seekStartMs + deltaSeekMs).coerceIn(0L, engine.durationMs)
+                                    seekPreviewMs = (seekStartMs + deltaSeekMs).coerceIn(0L, latestEngine.durationMs)
                                     val sign = if (deltaSeekMs >= 0L) "+" else "-"
                                     gestureHudText = "$sign${formatDuration(abs(deltaSeekMs))} (${formatDuration(seekPreviewMs)})"
                                 }
@@ -12416,7 +12400,7 @@ internal fun HeroVideoPlayerScreen(
                     // The seek lands when the finger lifts, the same as the scrubber. Seeking per
                     // frame would mean one download window per frame on a cloud file.
                     if (mode == ActiveGestureMode.HORIZONTAL_SEEK) {
-                        engine.seekTo(seekPreviewMs)
+                        latestEngine.seekTo(seekPreviewMs)
                     }
 
                     gestureGaugeFraction = null
@@ -12504,7 +12488,7 @@ internal fun HeroVideoPlayerScreen(
                         if (dragOffsetY.value > dismissThresholdPx) {
                             android.util.Log.i("ArcPlayer", "player closed: dragged ${dragOffsetY.value}px")
                             if (!prefsStore.backgroundAudioEnabled) {
-                                engine.pause()
+                                latestEngine.pause()
                             }
                             onDismiss()
                         } else {

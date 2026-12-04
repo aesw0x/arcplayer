@@ -409,6 +409,8 @@ internal data class HeroLaunchOrigin(
     val sourceBounds: Rect = Rect.Zero,
     val sourceCornerRadiusPx: Float = 0f,
     val inPlaceHero: Boolean = false,
+    val preferWorkSlot: Boolean = false,
+    val keptArtUrl: String? = null,
 )
 
 internal class HeroArtworkSlotRegistry {
@@ -610,15 +612,16 @@ internal fun CollectionScreens(
                         CollectionEmpty(if (titles.isEmpty()) emptyMessage else "No ${selectedFilter.label.lowercase()} yet.", onManageCollection, onOpenDevice, manageLabel)
                     }
                     itemsIndexed(filtered, key = { _, title -> title.group.key }) { index, title ->
+                        val gridSlotKey = "${tab.name}:grid:${title.group.key}"
                         StaggeredListItem(index, "shelf:${title.group.key}") {
                             CollectionPoster(
                                 title = title,
                                 modifier = Modifier.fillMaxWidth(),
                                 prefsStore = prefsStore,
                                 savedIds = savedIds,
-                                slotKey = "grid:${title.group.key}",
+                                slotKey = gridSlotKey,
                                 heroSlots = heroSlots,
-                                isHidden = "grid:${title.group.key}" in hiddenHeroSlotKeys,
+                                isHidden = gridSlotKey in hiddenHeroSlotKeys,
                                 isInteractive = isHeroInteractive,
                                 onOpen = onOpenTitle,
                             )
@@ -1209,8 +1212,21 @@ private fun CollectionContinueCard(
         Modifier.jellyClick(role = Role.Button, onClickLabel = "Resume ${entry.name}") {
             val bounds = artworkCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot()
             onPlay(
-                if (bounds != null) HeroLaunchOrigin(slotKey, bounds, cornerRadiusPx)
-                else HeroLaunchOrigin(sourceCornerRadiusPx = cornerRadiusPx)
+                if (bounds != null) {
+                    HeroLaunchOrigin(
+                        slotKey = slotKey,
+                        sourceBounds = bounds,
+                        sourceCornerRadiusPx = cornerRadiusPx,
+                        preferWorkSlot = work != null,
+                        keptArtUrl = workArtUrl,
+                    )
+                } else {
+                    HeroLaunchOrigin(
+                        sourceCornerRadiusPx = cornerRadiusPx,
+                        preferWorkSlot = work != null,
+                        keptArtUrl = workArtUrl,
+                    )
+                }
             )
         }
     } else {

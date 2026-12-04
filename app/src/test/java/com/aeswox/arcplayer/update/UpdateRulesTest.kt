@@ -62,6 +62,10 @@ class UpdateRulesTest {
         assertEquals("ArcPlayer-1.0.1-universal.apk", UpdateRules.apkFor(onlyUniversal, listOf("arm64-v8a"))?.name)
         val noApks = listOf(ReleaseAsset("SHA256SUMS.txt", "https://example.test/sums"))
         assertNull(UpdateRules.apkFor(noApks, listOf("arm64-v8a")))
+        val mismatchedAbi = listOf(ReleaseAsset("ArcPlayer-1.0.1-x86_64.apk", "https://example.test/x64"))
+        assertNull(UpdateRules.apkFor(mismatchedAbi, listOf("arm64-v8a")))
+        val untaggedApk = listOf(ReleaseAsset("ArcPlayer-1.0.1.apk", "https://example.test/single"))
+        assertEquals("ArcPlayer-1.0.1.apk", UpdateRules.apkFor(untaggedApk, listOf("arm64-v8a"))?.name)
         assertNull(UpdateRules.apkFor(emptyList(), listOf("arm64-v8a")))
     }
 

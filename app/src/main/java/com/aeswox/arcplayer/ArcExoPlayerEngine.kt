@@ -353,6 +353,9 @@ class ArcExoPlayerEngine(
 
     override fun openMedia(video: VideoItem) {
         currentMediaPath = video.uri.takeIf { it.scheme == "file" }?.path
+        cueBuffer.clear()
+        lastRenderedCues = emptyList()
+        subtitleView.setCues(emptyList())
         if (externalSubsForVideoId != video.id) {
             // External subtitles belong to the film they were offered for; a stall re-open of the
             // same copy keeps them, a step onto another part loses them with its caption.
@@ -448,6 +451,9 @@ class ArcExoPlayerEngine(
     }
 
     override fun selectSubtitleTrackInPlayer(trackId: Int) {
+        cueBuffer.clear()
+        lastRenderedCues = emptyList()
+        subtitleView.setCues(emptyList())
         applyTextSelection(trackId)
         selectedSubtitleTrackId = trackId
     }
@@ -492,6 +498,9 @@ class ArcExoPlayerEngine(
 
     private fun rebuildItemAt(positionMs: Long) {
         val video = currentVideo ?: return
+        cueBuffer.clear()
+        lastRenderedCues = emptyList()
+        subtitleView.setCues(emptyList())
         // Replacing the item is how a track reaches a Media3 player at all; playWhenReady survives
         // the swap, so a film that was moving keeps moving and one paused on a frame stays put.
         player.setMediaItem(buildMediaItem(video), positionMs.coerceAtLeast(0L))
@@ -687,11 +696,14 @@ class ArcExoPlayerEngine(
         // being shown the moment they asked for, and the captions should agree with it.
         val queryUs = currentPositionMs * 1000L - subtitleDelayMs * 1000L
         val selectedRef = textRefs[selectedSubtitleTrackId]
-        val isSelectedExternal = selectedRef != null &&
-            selectedRef.first.getTrackFormat(selectedRef.second).label in externalSubs.map { it.label }
-        val parsedTimelineUsable = externalSubs.any { it.cues.isNotEmpty() }
-        return if (isSelectedExternal && parsedTimelineUsable) {
-            cuesFromParsedTimeline(queryUs)
+        val selectedLabel = selectedRef?.let { (group, index) -> group.getTrackFormat(index).label }
+        val selectedExternal = if (selectedLabel != null) {
+            externalSubs.lastOrNull { it.label == selectedLabel }
+        } else {
+            null
+        }
+        return if (selectedExternal != null && selectedExternal.cues.isNotEmpty()) {
+            cuesFromParsedTimeline(selectedExternal, queryUs)
         } else {
             // A file whose bytes refused to parse locally is still handed to the player as a track,
             // which parses it on its own and reports through the buffer — so the buffer is the
@@ -704,15 +716,13 @@ class ArcExoPlayerEngine(
      * Cues for [queryUs] out of a fully parsed file. Any moment in either direction can be asked
      * for, because the whole timeline is already in hand.
      */
-    private fun cuesFromParsedTimeline(queryUs: Long): List<Cue> {
+    private fun cuesFromParsedTimeline(sub: ExternalSubtitle, queryUs: Long): List<Cue> {
         var active: List<Cue> = emptyList()
-        externalSubs.forEach { sub ->
-            sub.cues.forEach { timed ->
-                if (timed.startTimeUs > queryUs) return@forEach
-                val endUs = if (timed.durationUs == C.TIME_UNSET || timed.durationUs <= 0L) Long.MAX_VALUE
-                    else timed.endTimeUs
-                if (queryUs < endUs) active = timed.cues
-            }
+        sub.cues.forEach { timed ->
+            if (timed.startTimeUs > queryUs) return@forEach
+            val endUs = if (timed.durationUs == C.TIME_UNSET || timed.durationUs <= 0L) Long.MAX_VALUE
+                else timed.endTimeUs
+            if (queryUs < endUs) active = timed.cues
         }
         return active
     }

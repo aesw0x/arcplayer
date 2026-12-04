@@ -44,6 +44,7 @@ sealed class UpdateCheck {
  */
 internal class UpdateManager(private val context: Context) {
 
+    @Volatile
     private var downloadId = -1L
 
     /**

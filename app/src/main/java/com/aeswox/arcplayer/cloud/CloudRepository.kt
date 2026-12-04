@@ -248,6 +248,24 @@ class CloudRepository(
         _progress.value[video.fileId]?.isComplete != true &&
             sequentialOnlyFiles.contains(video.fileId)
 
+    /**
+     * Refreshes contiguous downloaded prefix facts for a sequential-only CDN file, and nudges TDLib
+     * from offset 0 only if no transfer is active or completed yet.
+     */
+    suspend fun refreshSequentialPrefix(video: CloudVideoItem): Long {
+        if (DemoCatalog.isDemo(video) || _progress.value[video.fileId]?.isComplete == true) {
+            return video.sizeBytes.coerceAtLeast(0L)
+        }
+        val facts = pollFacts(video.fileId)
+        if (facts != null) {
+            publishProgress(video.fileId, facts)
+            if (!facts.isDownloadingActive && !facts.isDownloadingCompleted) {
+                cappedCall(TdApi.DownloadFile(video.fileId, PRIORITY, 0L, 0L, false))
+            }
+        }
+        return readablePrefixBytes(video)
+    }
+
     /** Highest contiguous byte offset readable from byte 0 without hitting a sparse hole. */
     fun readablePrefixBytes(video: CloudVideoItem): Long {
         if (DemoCatalog.isDemo(video) || _progress.value[video.fileId]?.isComplete == true) {
@@ -1948,17 +1966,26 @@ class CloudRepository(
                 if (readable > 0L) return readable
 
                 val now = SystemClock.elapsedRealtime()
+                val activeWindowLength = if (facts.isDownloadingActive) {
+                    maxOf(facts.downloadedPrefixSize, CloudWindowPlanner.DEFAULT_WINDOW_BYTES)
+                } else {
+                    facts.downloadedPrefixSize
+                }
                 if (seekDepth.get() == 0 && now - lastReaimAt >= 2_000L && StreamWindow.shouldReaim(
                         position = offset,
                         windowStart = facts.downloadOffset,
-                        windowLength = facts.downloadedPrefixSize,
+                        windowLength = activeWindowLength,
                         active = facts.isDownloadingActive,
                         completed = facts.isDownloadingCompleted,
                         alreadyDelivered = deliveredRuns[video.fileId] ?: DeliveredRun.NONE
                     )
                 ) {
                     lastReaimAt = now
-                    advanceWindow(video, offset)
+                    if (facts.isDownloadingActive && !isSequentialOnly(video) && !fetchingWhole(video.fileId)) {
+                        redirectWindow(video, offset)
+                    } else {
+                        advanceWindow(video, offset)
+                    }
                 }
             }
             if (SystemClock.elapsedRealtime() >= deadline) return 0L
@@ -2101,6 +2128,11 @@ class CloudRepository(
     suspend fun breakOffFetch(video: CloudVideoItem) {
         val fileId = video.fileId
         inUse.remove(fileId)
+        if (fetchingWhole(fileId)) {
+            demoteToKeepPriority(video)
+            Log.i(TAG, "fetch demoted without cancelling whole-file download file=$fileId")
+            return
+        }
         if (!DemoCatalog.isDemo(video)) tryCall(TdApi.CancelDownloadFile(fileId, false))
         demoteToKeepPriority(video)
         _progress.value = _progress.value - fileId

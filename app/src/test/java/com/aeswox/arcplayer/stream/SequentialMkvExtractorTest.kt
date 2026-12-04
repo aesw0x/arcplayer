@@ -77,6 +77,32 @@ class SequentialMkvExtractorTest {
         assertEquals(built.clusterOffsets[2], clampedSeek.position)
     }
 
+    @Test
+    fun `cluster seek map skips large attachments past 256 KB to locate first cluster`() {
+        val built = buildSyntheticMkv(
+            timecodeScaleNs = 1_000_000L,
+            clusterTimesMs = listOf(0L, 60_000L, 120_000L),
+            clusterPayloadBytes = 64 * 1024,
+            attachmentBytes = 512 * 1024,
+        )
+        val file = writeTempMkv(built.bytes)
+        val durationUs = 180_000_000L
+
+        val seekMap = ClusterScanningSeekMap(
+            filePath = { file.absolutePath },
+            durationUs = durationUs,
+            readablePrefixBytes = { built.bytes.size.toLong() },
+        )
+
+        val seek0 = seekMap.getSeekPoints(0L).first
+        assertEquals(0L, seek0.timeUs)
+        assertEquals(built.clusterOffsets[0], seek0.position)
+
+        val seek60 = seekMap.getSeekPoints(60_000_000L).first
+        assertEquals(60_000_000L, seek60.timeUs)
+        assertEquals(built.clusterOffsets[1], seek60.position)
+    }
+
     private fun writeTempMkv(bytes: ByteArray): File =
         tempFolder.newFile("sample.mkv").apply { writeBytes(bytes) }
 
@@ -89,6 +115,7 @@ class SequentialMkvExtractorTest {
         timecodeScaleNs: Long,
         clusterTimesMs: List<Long>,
         clusterPayloadBytes: Int,
+        attachmentBytes: Int = 0,
     ): SyntheticMkv {
         val out = ByteArrayOutputStream()
         // Minimal EBML header (ID 0x1A45DFA3)
@@ -117,6 +144,13 @@ class SequentialMkvExtractorTest {
             }
         }.toByteArray()
         out.write(info)
+
+        if (attachmentBytes > 0) {
+            val attachments = MkvSeekIndex.ElementBuilder().apply {
+                raw(0x1941A469L, ByteArray(attachmentBytes) { 0x5A })
+            }.toByteArray()
+            out.write(attachments)
+        }
 
         val clusterOffsets = mutableListOf<Long>()
         val scaleMsDivisor = (timecodeScaleNs / 1_000_000.0).coerceAtLeast(0.001)

@@ -41,11 +41,18 @@ class TvCloudStreams(private val repository: CloudRepository) {
 
             current?.let { held ->
                 if (held.session.stableId != item.stableId) {
-                    return@withLock StreamOpenResult.Busy
+                    if (held.handles == 0) {
+                        idleClose?.cancel()
+                        held.session.close()
+                        current = null
+                    } else {
+                        return@withLock StreamOpenResult.Busy
+                    }
+                } else {
+                    idleClose?.cancel()
+                    held.handles++
+                    return@withLock opened(item, held)
                 }
-                idleClose?.cancel()
-                held.handles++
-                return@withLock opened(item, held)
             }
 
             when (val result = repository.openTvReadSession(item.cloudVideo)) {

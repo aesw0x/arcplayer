@@ -136,7 +136,7 @@ val validateReleaseInputs by tasks.registering {
         }
     }
 }
-tasks.matching { it.name == "preGithubReleaseBuild" }.configureEach {
+tasks.matching { it.name == "preGithubReleaseBuild" || it.name == "prePlayReleaseBuild" }.configureEach {
     dependsOn(validateReleaseInputs)
 }
 

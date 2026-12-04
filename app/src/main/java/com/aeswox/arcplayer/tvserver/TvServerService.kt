@@ -88,6 +88,10 @@ class TvServerService : Service() {
         val config = TvServerConfigStore.load(this)
         if (!config.enabled) {
             // The door is shut, and the system redelivering a sticky start is not somebody opening it.
+            // Satisfy Android 12+'s startForegroundService contract before stopping, then remove the
+            // transient notification immediately.
+            startForegroundCompat(config)
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -104,6 +108,9 @@ class TvServerService : Service() {
         // Opened beside the server rather than at the top of this method: an approved TV is handed
         // [config.token], so the two must come from the same read. A pairing key that the running server
         // would answer 401 to is a prompt the viewer tapped for nothing.
+        if (intent?.action == ACTION_RESTART) {
+            TvPairing.close()
+        }
         TvPairing.open(this, config.token)
 
         val started = LocalStreamServer(

@@ -50,7 +50,11 @@ internal object UpdateRules {
         for (abi in abis) {
             apks.firstOrNull { it.name.contains(abi, ignoreCase = true) }?.let { return it }
         }
-        return apks.firstOrNull { it.name.contains("universal", ignoreCase = true) } ?: apks.firstOrNull()
+        apks.firstOrNull { it.name.contains("universal", ignoreCase = true) }?.let { return it }
+        val knownAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        return apks.firstOrNull { asset ->
+            knownAbis.none { abi -> asset.name.contains(abi, ignoreCase = true) }
+        }
     }
 
     /**

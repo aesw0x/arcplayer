@@ -38,13 +38,16 @@ object TvPairing {
     val pending: StateFlow<List<PairRequest>> = waiting.asStateFlow()
 
     private val codes = PairingCodes(token = { currentKey })
+    @Volatile
     private var currentKey: String = ""
+    @Volatile
     private var app: Context? = null
 
     /** Code → notification slot. At most three codes wait, so three slots is the exact size needed. */
     private val slots = LinkedHashMap<String, Int>()
 
     /** Called when the door binds. [token] is the key an approved TV is handed. */
+    @Synchronized
     fun open(context: Context, token: String) {
         app = context.applicationContext
         currentKey = token
@@ -52,6 +55,7 @@ object TvPairing {
     }
 
     /** Called when the door closes: nobody can poll, so nothing is worth remembering. */
+    @Synchronized
     fun close() {
         app?.let { context ->
             manager(context)?.let { notificationManager ->
@@ -66,6 +70,7 @@ object TvPairing {
     }
 
     /** A TV on the LAN wants in. Remembers the request, shows the code, and asks the viewer. */
+    @Synchronized
     fun request(tvName: String, tvModel: String): PairRequest {
         val named = tvName.trim().takeIf { it.isNotEmpty() } ?: "TV"
         val request = codes.request(named.take(NAME_LIMIT), tvModel.trim().take(NAME_LIMIT))
@@ -85,6 +90,7 @@ object TvPairing {
      * `pending`, but a screen left open would keep offering Allow beside a code that can no longer be
      * approved. So the Settings card asks once a second while it is showing something.
      */
+    @Synchronized
     fun sweep() {
         publish()
     }
@@ -95,6 +101,7 @@ object TvPairing {
      * A code that already expired still clears its own notification: the shade can hold a prompt far past
      * its 120 s, and a tap on a dead prompt should make it go away rather than do nothing.
      */
+    @Synchronized
     fun answer(code: String, approved: Boolean): Boolean {
         val answered = codes.answer(code, approved)
         publish()
