@@ -57,13 +57,12 @@ data class TrackOption(
 )
 
 /**
- * The two engines behind playback. LibVLC is today's engine and stays the default, so an update
- * changes nothing for the viewer until they ask; Media3 is the second answer, selectable in
- * Settings and applied from the next film that opens.
+ * The two engines behind playback. Media3 (ExoPlayer) is the default engine; LibVLC is the
+ * second answer, selectable in Settings and applied from the next film that opens.
  */
 enum class PlayerEngineKind(val label: String, val summary: String) {
-    LIBVLC("LibVLC", "VideoLAN engine — the broadest codec support, subtitles drawn into the picture."),
     MEDIA3("ExoPlayer", "AndroidX Media3 engine — platform codecs with a subtitle overlay tuned to the app."),
+    LIBVLC("LibVLC", "VideoLAN engine — the broadest codec support, subtitles drawn into the picture."),
 }
 
 /** Builds the engine a film will play on. Called once per player screen, on the main thread. */
@@ -139,6 +138,17 @@ abstract class ArcPlayerEngine protected constructor(
     @Volatile
     var onAwaitReadableBytes: (suspend (Long) -> Long)? = null
 
+    /**
+     * Whether the current cloud stream is forced to download sequentially from byte 0 (e.g. a CDN
+     * file where TDLib rejects random-access seeks), so containers like MKV should skip EOF cue seeks.
+     */
+    @Volatile
+    var isSequentialOnlySource: (() -> Boolean)? = null
+
+    /** Contiguous readable prefix bytes from offset 0 for sequential-only sources. */
+    @Volatile
+    var onReadablePrefixBytes: (() -> Long)? = null
+
     protected val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     protected var bufferedSeek: Job? = null
 
@@ -202,6 +212,13 @@ abstract class ArcPlayerEngine protected constructor(
      * player cannot read, and the shelf usually holds another one of the same part.
      */
     var openRefused by mutableStateOf(false)
+        protected set
+
+    /**
+     * Strict per-video signal that ExoPlayer rejected or cannot decode this file's video codec or
+     * container format, allowing [VideoPlayerScreen] to fall back to LibVLC for this film alone.
+     */
+    var unsupportedFormatForFallback by mutableStateOf(false)
         protected set
 
     /** Whether the file currently loaded has painted once, kept across a stall re-open of the same file. */
@@ -516,6 +533,7 @@ abstract class ArcPlayerEngine protected constructor(
             // one — and the fact that this one has not been seen yet — start from nothing.
             hasPaintedForLoadedVideo = false
             openRefused = false
+            unsupportedFormatForFallback = false
         }
         // Whatever caption was on the last media went away with it, and this one has not been given one.
         captionIsOn = false

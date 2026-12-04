@@ -44,6 +44,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -62,6 +63,8 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.DecayAnimationSpec
 import androidx.compose.animation.core.EaseInOutSine
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDp
@@ -209,6 +212,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size as ComposeSize
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -217,6 +221,7 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -225,6 +230,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -249,6 +256,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowInsetsCompat
@@ -271,10 +279,17 @@ import com.aeswox.arcplayer.update.UpdateManager
 import com.aeswox.arcplayer.update.UpdateProgress
 import com.aeswox.arcplayer.ui.components.ClapperIntroGate
 import com.aeswox.arcplayer.ui.components.FrostedDialog
+import com.aeswox.arcplayer.ui.components.FrostedHeroArtworkSlot
+import com.aeswox.arcplayer.ui.components.FrostedHeroMorphOverlay
+import com.aeswox.arcplayer.ui.components.FrostedHeroSession
+import com.aeswox.arcplayer.ui.components.FrostedMagneticSlider
 import com.aeswox.arcplayer.ui.components.FrostedModalPanel
 import com.aeswox.arcplayer.ui.components.HugeIcons
 import com.aeswox.arcplayer.ui.components.MorphingMenu
 import com.aeswox.arcplayer.ui.components.MorphingMenuItem
+import com.aeswox.arcplayer.ui.components.VideoLandscapeMorphOverlay
+import com.aeswox.arcplayer.ui.components.VideoLandscapeMorphSession
+import com.aeswox.arcplayer.ui.components.unclippedBoundsInRoot
 import com.aeswox.arcplayer.ui.haptics.AppHaptics
 import com.aeswox.arcplayer.ui.haptics.HapticIntensity
 import com.aeswox.arcplayer.ui.theme.Background as JellyBackground
@@ -377,6 +392,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -648,7 +664,7 @@ class ArcPreferencesStore(context: Context) {
      * LibVLC stays the default so an update changes nothing for the viewer until they ask; a switch
      * takes effect from the next player screen, because a running engine is not swapped mid-film.
      */
-    var playerEngine by mutableStateOf(PlayerEngineKind.LIBVLC)
+    var playerEngine by mutableStateOf(PlayerEngineKind.MEDIA3)
         private set
 
     /**
@@ -757,7 +773,7 @@ class ArcPreferencesStore(context: Context) {
             val loadedSeekSec = prefs.getInt("double_tap_seek_seconds", 10)
             doubleTapSeekSeconds = if (loadedSeekSec in listOf(5, 10, 15, 20)) loadedSeekSec else 10
             playerEngine = PlayerEngineKind.entries.find { it.name == prefs.getString("player_engine", null) }
-                ?: PlayerEngineKind.LIBVLC
+                ?: PlayerEngineKind.MEDIA3
             subtitleLiftPercent = prefs.getInt("subtitle_lift_pct", 0).coerceIn(SUBTITLE_LIFT_MIN_PERCENT, SUBTITLE_LIFT_MAX_PERCENT)
             subtitleSizePercent = prefs.getInt("subtitle_size_pct", 100).coerceIn(SUBTITLE_SIZE_MIN_PERCENT, SUBTITLE_SIZE_MAX_PERCENT)
 
@@ -2453,63 +2469,210 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
     }
 
     /**
-     * The shelf card opened as a page.
+     * Active and closing hero morph sessions for [CloudTitleInfoPage].
      *
-     * Kept off [rememberSaveable] on purpose: a page is opened by a tap and thrown away by a back
-     * press, and its payload is a whole [TitleGroup], which has no sane way to survive a rotation.
-     * [lastShelfTitle] exists only so the page still has something to draw while it fades out.
+     * Uses Frosted Jelly's [FrostedHeroMorphOverlay] + [HeroArtworkSlotRegistry] (`movableContentOf`)
+     * so the tapped poster card itself lifts out of the grid/rail and morphs into the detail page.
      */
-    var shelfTitle by remember { mutableStateOf<ShelfTitle?>(null) }
-    var lastShelfTitle by remember { mutableStateOf<ShelfTitle?>(null) }
+    data class TitleHeroSession(
+        val title: ShelfTitle,
+        val origin: HeroLaunchOrigin,
+        val sessionId: Long,
+        val isClosing: Boolean = false,
+        val reopenTrigger: Int = 0,
+    )
+
+    var activeHero by remember { mutableStateOf<TitleHeroSession?>(null) }
+    var closingHeroes by remember { mutableStateOf(emptyList<TitleHeroSession>()) }
+    var nextHeroSessionId by remember { mutableLongStateOf(1L) }
+
+    data class ContinueMorphSession(
+        val playback: ActiveVideoPlayback,
+        val origin: HeroLaunchOrigin,
+        val artUrl: String?,
+        val localVideo: VideoItem?,
+        val sessionId: Long,
+        val isClosing: Boolean = false,
+        val startFromOpen: Boolean = false,
+        val expectPortraitOnClose: Boolean = true,
+    )
+
+    var continueMorph by remember { mutableStateOf<ContinueMorphSession?>(null) }
+    var nextContinueMorphSessionId by remember { mutableLongStateOf(1L) }
+
+    val heroSlots = remember { HeroArtworkSlotRegistry() }
+    val allHeroSessions = closingHeroes + listOfNotNull(activeHero)
+    val hiddenHeroSlotKeys = (
+        allHeroSessions.mapNotNull { it.origin.slotKey } +
+            listOfNotNull(continueMorph?.origin?.slotKey)
+        ).toSet()
+    val detailsVisible = allHeroSessions.isNotEmpty()
+    val isHeroInteractive = activeHero == null && continueMorph == null
+    val shelfTitle = activeHero?.title
+
+    fun openHeroTitle(title: ShelfTitle, origin: HeroLaunchOrigin = HeroLaunchOrigin()) {
+        val slotKey = origin.slotKey
+        val reopening = if (slotKey != null) {
+            closingHeroes.firstOrNull { it.origin.slotKey == slotKey }
+        } else {
+            closingHeroes.firstOrNull { it.title.group.key == title.group.key }
+        }
+        if (reopening != null) {
+            activeHero?.let { closingHeroes = closingHeroes + it.copy(isClosing = true) }
+            activeHero = null
+            closingHeroes = closingHeroes - reopening
+            activeHero = reopening.copy(
+                title = title,
+                isClosing = false,
+                reopenTrigger = reopening.reopenTrigger + 1,
+            )
+            return
+        }
+        activeHero?.let { closingHeroes = closingHeroes + it.copy(isClosing = true) }
+        activeHero = TitleHeroSession(
+            title = title,
+            origin = origin,
+            sessionId = nextHeroSessionId++,
+        )
+    }
+
+    fun beginDismissHero(sessionId: Long) {
+        val session = activeHero?.takeIf { it.sessionId == sessionId } ?: return
+        activeHero = null
+        closingHeroes = closingHeroes + session.copy(isClosing = true)
+    }
+
+    fun reopenClosingHero(sessionId: Long) {
+        val closing = closingHeroes.firstOrNull { it.sessionId == sessionId } ?: return
+        activeHero?.let { closingHeroes = closingHeroes + it.copy(isClosing = true) }
+        activeHero = null
+        closingHeroes = closingHeroes - closing
+        activeHero = closing.copy(
+            isClosing = false,
+            reopenTrigger = closing.reopenTrigger + 1,
+        )
+    }
+
+    fun finishDismissHero(sessionId: Long) {
+        closingHeroes = closingHeroes.filterNot { it.sessionId == sessionId }
+    }
+
     /**
-     * The cast headshot tapped on a title page, pushed over that page as a third level.
+     * Active and closing circular hero morph sessions for [PersonPage], lifted from tapped cast
+     * avatars on [CloudTitleInfoPage] just like Frosted Jelly's Artist cards.
      *
-     * Only a cast tap opens it — there is no search route and no rail of people anywhere else — so the
-     * payload is the cast row itself, which already carries the name and face to draw while the
-     * catalogue answer is on its way. Cleared with the title page beneath it: a person left standing
-     * over a shelf that has closed would be a page with no way back to where it came from.
+     * Cleared with the title page beneath it: a person left standing over a shelf that has closed
+     * would be a page with no way back to where it came from.
      */
-    var personPage by remember { mutableStateOf<CastMember?>(null) }
-    var lastPersonPage by remember { mutableStateOf<CastMember?>(null) }
-    LaunchedEffect(personPage) { personPage?.let { lastPersonPage = it } }
+    data class PersonHeroSession(
+        val member: CastMember,
+        val origin: HeroLaunchOrigin,
+        val sessionId: Long,
+        val isClosing: Boolean = false,
+        val reopenTrigger: Int = 0,
+    )
+
+    var activePersonHero by remember { mutableStateOf<PersonHeroSession?>(null) }
+    var closingPersonHeroes by remember { mutableStateOf(emptyList<PersonHeroSession>()) }
+    var nextPersonHeroSessionId by remember { mutableLongStateOf(1L) }
+    val personHeroSlots = remember { HeroArtworkSlotRegistry() }
+    val allPersonHeroSessions = closingPersonHeroes + listOfNotNull(activePersonHero)
+    val hiddenPersonSlotKeys = remember(allPersonHeroSessions) {
+        allPersonHeroSessions.mapNotNull { it.origin.slotKey }.toSet()
+    }
+    val isPersonHeroInteractive = activePersonHero == null
+    val personPage = activePersonHero?.member
+
+    fun openPersonHero(member: CastMember, origin: HeroLaunchOrigin = HeroLaunchOrigin()) {
+        val slotKey = origin.slotKey
+        val reopening = if (slotKey != null) {
+            closingPersonHeroes.firstOrNull { it.origin.slotKey == slotKey }
+        } else {
+            closingPersonHeroes.firstOrNull {
+                (it.member.personId != null && it.member.personId == member.personId) ||
+                    it.member.name == member.name
+            }
+        }
+        if (reopening != null) {
+            activePersonHero?.let { closingPersonHeroes = closingPersonHeroes + it.copy(isClosing = true) }
+            activePersonHero = null
+            closingPersonHeroes = closingPersonHeroes - reopening
+            activePersonHero = reopening.copy(
+                member = member,
+                isClosing = false,
+                reopenTrigger = reopening.reopenTrigger + 1,
+            )
+            return
+        }
+        activePersonHero?.let { closingPersonHeroes = closingPersonHeroes + it.copy(isClosing = true) }
+        activePersonHero = PersonHeroSession(
+            member = member,
+            origin = origin,
+            sessionId = nextPersonHeroSessionId++,
+        )
+    }
+
+    fun beginDismissPersonHero(sessionId: Long) {
+        val session = activePersonHero?.takeIf { it.sessionId == sessionId } ?: return
+        activePersonHero = null
+        closingPersonHeroes = closingPersonHeroes + session.copy(isClosing = true)
+    }
+
+    fun reopenClosingPersonHero(sessionId: Long) {
+        val closing = closingPersonHeroes.firstOrNull { it.sessionId == sessionId } ?: return
+        activePersonHero?.let { closingPersonHeroes = closingPersonHeroes + it.copy(isClosing = true) }
+        activePersonHero = null
+        closingPersonHeroes = closingPersonHeroes - closing
+        activePersonHero = closing.copy(
+            isClosing = false,
+            reopenTrigger = closing.reopenTrigger + 1,
+        )
+    }
+
+    fun finishDismissPersonHero(sessionId: Long) {
+        closingPersonHeroes = closingPersonHeroes.filterNot { it.sessionId == sessionId }
+    }
+
     LaunchedEffect(shelfTitle) {
-        shelfTitle?.let { lastShelfTitle = it }
-        if (shelfTitle == null) personPage = null
+        if (shelfTitle == null) {
+            activePersonHero = null
+            closingPersonHeroes = emptyList()
+        }
     }
     /** The shelf's titles, published out of the receding box so a person page can tell held work from not. */
     var shelfTitlesSnapshot by remember { mutableStateOf<List<ShelfTitle>>(emptyList()) }
-    // The shelf's own recede while a title page slides in over it. Frosted Jelly runs a detail push as
-    // two independent destination transitions rather than one linked number: the screen leaving dims on
-    // the shorter fade and shrinks on the longer slide, which is what gives the incoming page depth.
-    // Going back is not the same move played backwards — the reference lets the home screen spring the
-    // last stretch into place, so the shelf overshoots its full size a hair and settles.
-    val detailOpen = shelfTitle != null
-    val shelfRecede by animateFloatAsState(
-        targetValue = if (detailOpen) 1f else 0f,
-        animationSpec = if (detailOpen) tween(durationMillis = 600, easing = DetailPushEase)
-        else spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow),
-        label = "ShelfRecedeScale"
+    val continueOverlayOpening = continueMorph?.let { !it.isClosing } == true
+    val blurShelfForOverlay =
+        (activeHero != null && !activeHero!!.origin.inPlaceHero) || continueOverlayOpening
+    val backgroundBlurProgress = animateFloatAsState(
+        targetValue = if (blurShelfForOverlay) 1f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.9f,
+            stiffness = 310f,
+        ),
+        label = "libraryBackgroundBlur"
     )
-    val shelfDim by animateFloatAsState(
-        targetValue = if (detailOpen) 1f else 0f,
-        animationSpec = if (detailOpen) tween(durationMillis = 400)
-        else spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow),
-        label = "ShelfRecedeFade"
+    val maxBackgroundBlurRadiusPx = with(LocalDensity.current) { 12.dp.toPx() }
+    val navBarHideProgress = animateFloatAsState(
+        targetValue = if (activeHero != null || continueOverlayOpening) 1f else 0f,
+        animationSpec = if (activeHero != null || continueOverlayOpening) {
+            spring(dampingRatio = 0.85f, stiffness = 420f)
+        } else {
+            spring(dampingRatio = 0.68f, stiffness = 340f)
+        },
+        label = "floatingNavBarSlide"
     )
-    // The same two transitions one level up: the title page recedes under a person page exactly as the
-    // shelf recedes under it, so depth reads the same at every step of the stack.
-    val personOpen = personPage != null
-    val infoRecede by animateFloatAsState(
-        targetValue = if (personOpen) 1f else 0f,
-        animationSpec = if (personOpen) tween(durationMillis = 600, easing = DetailPushEase)
-        else spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow),
-        label = "InfoRecedeScale"
-    )
-    val infoDim by animateFloatAsState(
-        targetValue = if (personOpen) 1f else 0f,
-        animationSpec = if (personOpen) tween(durationMillis = 400)
-        else spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessLow),
-        label = "InfoRecedeFade"
+    val pauseLibraryGlassSource by remember {
+        derivedStateOf { (activeHero != null || continueOverlayOpening) && navBarHideProgress.value >= 0.98f }
+    }
+    // Same 12.dp Frosted Jelly backdrop blur for CloudTitleInfoPage while a cast PersonPage opens.
+    val personBackgroundBlurProgress = animateFloatAsState(
+        targetValue = if (activePersonHero != null) 1f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.9f,
+            stiffness = 310f,
+        ),
+        label = "personBackgroundBlur"
     )
     val cloudRepository = remember(
         prefsStore.telegramApiId,
@@ -2604,7 +2767,9 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
     }
 
     var activePlayback by remember { mutableStateOf<ActiveVideoPlayback?>(null) }
-    LaunchedEffect(activePlayback != null) { onPlaybackActive(activePlayback != null) }
+    LaunchedEffect(activePlayback != null || continueMorph != null) {
+        onPlaybackActive(activePlayback != null || continueMorph != null)
+    }
 
     // A page pushed over the search field does not take the field's focus away — it keeps sitting there
     // behind the slide, so the keyboard it asked for stays standing over the page the tap just opened.
@@ -2705,26 +2870,69 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
      * The ◀▶ part skip has always launched this way; a Play button that resolved first only moved the
      * same wait onto the info page, where it looked like the app had frozen.
      */
-    val launchShelfVideo: (Playable, List<Playable>, List<List<Long>>, MediaCard?) -> Unit =
-        { item, list, slots, titleCard ->
-            cloudNotice = null
-            holdShelfCopy(item)
-            val prefix = item.morphPrefix()
-            morphingVideoKey = "${prefix}_${item.stableId}"
-            prefsStore.rememberWatchedAt(item.stableId)
-            // The queue is the whole work, and the player only ever sees rows of one shape: it opens a
-            // Uri when there is one, and asks the channel for the file behind a negative id when there
-            // is not. Which of those a given row needs is a question the row answers by itself.
-            val rows = list.map { it.toPlayerRow() }
-            activePlayback = ActiveVideoPlayback(
-                video = rows.firstOrNull { it.id == item.stableId } ?: item.toPlayerRow(),
-                playlist = rows,
-                sharedKeyPrefix = prefix,
-                cloudSources = list.filterIsInstance<CloudVideoItem>(),
-                copySlots = slots,
-                titleCard = titleCard
+    fun launchShelfVideo(
+        item: Playable,
+        list: List<Playable>,
+        slots: List<List<Long>>,
+        titleCard: MediaCard?,
+        origin: HeroLaunchOrigin? = null,
+    ) {
+        cloudNotice = null
+        holdShelfCopy(item)
+        val prefix = item.morphPrefix()
+        morphingVideoKey = "${prefix}_${item.stableId}"
+        prefsStore.rememberWatchedAt(item.stableId)
+        // The queue is the whole work, and the player only ever sees rows of one shape: it opens a
+        // Uri when there is one, and asks the channel for the file behind a negative id when there
+        // is not. Which of those a given row needs is a question the row answers by itself.
+        val rows = list.map { it.toPlayerRow() }
+        val built = ActiveVideoPlayback(
+            video = rows.firstOrNull { it.id == item.stableId } ?: item.toPlayerRow(),
+            playlist = rows,
+            sharedKeyPrefix = prefix,
+            cloudSources = list.filterIsInstance<CloudVideoItem>(),
+            copySlots = slots,
+            titleCard = titleCard
+        )
+        if (origin != null && origin.slotKey != null &&
+            origin.sourceBounds.width > 1f && origin.sourceBounds.height > 1f
+        ) {
+            val matchedTitle = shelfTitlesSnapshot.firstOrNull { st ->
+                st.parts.any { it.stableId == item.stableId }
+            }
+            val artUrl = matchedTitle?.let { shelfArtUrl(it, prefsStore.titleDetail(it.providerId, it.isSeries)) }
+                ?: titleCard?.posterUrl?.takeIf { it.isNotBlank() }
+            continueMorph = ContinueMorphSession(
+                playback = built,
+                origin = origin,
+                artUrl = artUrl,
+                localVideo = null,
+                sessionId = nextContinueMorphSessionId++,
+                expectPortraitOnClose = context.resources.configuration.screenWidthDp < 600,
             )
+        } else {
+            continueMorph = null
+            activePlayback = built
         }
+    }
+
+    fun setWindowRotationAnimation(mode: Int) {
+        val win = context.findActivity()?.window ?: return
+        val attrs = win.attributes
+        if (attrs.rotationAnimation != mode) {
+            attrs.rotationAnimation = mode
+            win.attributes = attrs
+        }
+    }
+
+    fun dismissPlayback() {
+        val morph = continueMorph
+        if (morph != null) {
+            setWindowRotationAnimation(WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT)
+            continueMorph = morph.copy(isClosing = true, startFromOpen = true)
+        }
+        activePlayback = null
+    }
 
     /**
      * Hand a film's bytes back the moment it is put down.
@@ -2755,7 +2963,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
      * report about a shelf that still holds the thing.
      */
     val removeFromShelf: (ShelfTitle) -> Unit = { opened ->
-        shelfTitle = null
+        activeHero?.let { beginDismissHero(it.sessionId) }
         coroutineScope.launch {
             cloudResolving = true
             val folder = prefsStore.movieFolderChatId
@@ -2776,7 +2984,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
 
     BackHandler(enabled = activePlayback != null) {
         android.util.Log.i("ArcPlayer", "player closed: back")
-        activePlayback = null
+        dismissPlayback()
     }
 
     BackHandler(enabled = activePlayback == null && isSearchExpanded) {
@@ -2809,18 +3017,6 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
     }
     BackHandler(enabled = activePlayback == null && showingBrowser && !isSearchExpanded) {
         leaveBrowser()
-    }
-
-    // Registered last so it wins over the screens underneath it, and disabled while the player is up:
-    // the page stays open behind the film, so backing out of playback lands on the page and not on the
-    // grid it came from.
-    BackHandler(enabled = activePlayback == null && shelfTitle != null) {
-        shelfTitle = null
-    }
-    // Composed after the title page's handler so it wins while a person page is up: one back press
-    // unwinds one level, landing on the title whose cast was tapped rather than on the shelf.
-    BackHandler(enabled = activePlayback == null && personPage != null) {
-        personPage = null
     }
 
     val foldersGridState = rememberLazyGridState()
@@ -2980,8 +3176,12 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
         AnimatedContent(
             targetState = activePlayback != null,
             transitionSpec = {
-                fadeIn(animationSpec = tween(260, easing = FastOutSlowInEasing)) togetherWith
-                    fadeOut(animationSpec = tween(260, easing = FastOutSlowInEasing))
+                if (continueMorph != null) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    fadeIn(animationSpec = tween(260, easing = FastOutSlowInEasing)) togetherWith
+                        fadeOut(animationSpec = tween(260, easing = FastOutSlowInEasing))
+                }
             },
             label = "HeroVideoPlayerTransition"
         ) { isPlayerOpen ->
@@ -2994,13 +3194,13 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                 Box(modifier = Modifier.fillMaxSize()) {
                 Box(
                     modifier = Modifier.fillMaxSize()
-                        // Recording stops while the info page is up, because the page records itself for
-                        // its own back circle. Two live full-screen blur targets is the one thing this
-                        // device's scroll budget cannot pay for, and the only consumer of this source —
-                        // the floating bar — is under the page anyway.
+                        // Recording stops only once the detail page is up and the floating bar has
+                        // finished sliding off-screen. Keeping it live during the slide avoids a
+                        // transparent capsule flash, while still sparing the device two full-screen
+                        // live blur targets while browsing the info page.
                         .jellySource(
-                            hazeState = if (shelfTitle == null) jellyHazeState else null,
-                            backdrop = if (shelfTitle == null) jellyBackdrop else null
+                            hazeState = if (!pauseLibraryGlassSource) jellyHazeState else null,
+                            backdrop = if (!pauseLibraryGlassSource) jellyBackdrop else null
                         )
                         .background(OneUiBackground)
                 ) {
@@ -3008,9 +3208,17 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            scaleX = 1f - 0.08f * shelfRecede
-                            scaleY = 1f - 0.08f * shelfRecede
-                            alpha = 1f - shelfDim
+                            val radiusPx = maxBackgroundBlurRadiusPx *
+                                backgroundBlurProgress.value.coerceIn(0f, 1f)
+                            renderEffect = if (radiusPx > 0.1f) {
+                                android.graphics.RenderEffect.createBlurEffect(
+                                    radiusPx,
+                                    radiusPx,
+                                    Shader.TileMode.CLAMP,
+                                ).asComposeRenderEffect()
+                            } else {
+                                null
+                            }
                         }
                 ) {
                 // Built above both branches, not inside one. Leaving for the browser used to throw the
@@ -3073,15 +3281,33 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                         snapshot = library,
                         topInset = statusBarTopPadding,
                         bottomInset = navBarBottomPadding,
-                        onOpenTitle = { shelfTitle = it },
-                        onShelfPlay = launchShelfVideo,
-                        onLocalPlay = { video, videos ->
+                        heroSlots = heroSlots,
+                        hiddenHeroSlotKeys = hiddenHeroSlotKeys,
+                        isHeroInteractive = isHeroInteractive,
+                        onOpenTitle = { title, origin -> openHeroTitle(title, origin) },
+                        onShelfPlay = { item, list, slots, card, origin ->
+                            launchShelfVideo(item, list, slots, card, origin)
+                        },
+                        onLocalPlay = { video, videos, origin ->
                             prefsStore.rememberWatchedAt(video.id)
-                            activePlayback = ActiveVideoPlayback(video, videos, "home_local")
+                            val built = ActiveVideoPlayback(video, videos, "home_local")
+                            if (origin != null && origin.slotKey != null &&
+                                origin.sourceBounds.width > 1f && origin.sourceBounds.height > 1f
+                            ) {
+                                continueMorph = ContinueMorphSession(
+                                    playback = built,
+                                    origin = origin,
+                                    artUrl = null,
+                                    localVideo = video,
+                                    sessionId = nextContinueMorphSessionId++,
+                                    expectPortraitOnClose = context.resources.configuration.screenWidthDp < 600,
+                                )
+                            } else {
+                                continueMorph = null
+                                activePlayback = built
+                            }
                         },
                         onOpenDevice = { openLibraryBrowser(LibraryPage.FOLDERS, CloudScreen.SHELF) },
-                        onOpenAllVideos = { openLibraryBrowser(LibraryPage.VIDEOS, CloudScreen.SHELF) },
-                        onOpenPlaylists = { openLibraryBrowser(LibraryPage.CLOUD, CloudScreen.PLAYLISTS) },
                         onManageCollection = { openLibraryBrowser(LibraryPage.CLOUD, CloudScreen.SHELF) },
                         // A count rather than the progress map: the byte ticks land many times a second,
                         // and a Library tab that recomposes with them is a Library tab that drops frames
@@ -3299,7 +3525,10 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                             cloudNotice = null
                                         },
                                         onBack = leaveBrowser,
-                                        onOpenShelfTitle = { shelfTitle = it },
+                                        heroSlots = heroSlots,
+                                        hiddenHeroSlotKeys = hiddenHeroSlotKeys,
+                                        isHeroInteractive = isHeroInteractive,
+                                        onOpenShelfTitle = { title, origin -> openHeroTitle(title, origin) },
                                         onOpenPlaylist = { name -> openedPlaylistName = name },
                                         onLongPressCustomPlaylist = { name -> playlistToDelete = name },
                                         onCreatePlaylistClick = {
@@ -3383,7 +3612,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                         },
                                         topPadding = browserTopPadding,
                                         bottomPadding = bottomContentPad,
-                                        onOpenTitle = { shelfTitle = it },
+                                        onOpenTitle = { openHeroTitle(it) },
                                         onCancelDownload = { file ->
                                             coroutineScope.launch { cloudRepository.cancelDownload(file) }
                                         },
@@ -3398,6 +3627,240 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                 }
                 }
                 }
+                }
+                // Hero morph and PersonPage live inside jellySource (above the 12.dp blur box) so
+                // Haze / LayerBackdrop captures the morphing poster underneath the floating navbar.
+                allHeroSessions.forEachIndexed { index, session ->
+                    key(session.sessionId) {
+                        val slotKey = session.origin.slotKey
+                        val artUrl = rememberShelfArtUrl(session.title, prefsStore)
+                        val artworkSlot = slotKey?.let { key -> heroSlots.slotFor(key, artUrl) }
+                        val renderTitlePage: @Composable (
+                            openFactor: () -> Float,
+                            detailAlpha: () -> Float,
+                            detailOffsetY: () -> Float,
+                            sourceAspectRatio: Float,
+                            isClosing: Boolean,
+                            onClose: () -> Unit,
+                            onReopenFromClosing: () -> Unit,
+                            inPlaceProgress: (() -> Float)?,
+                        ) -> Unit = { openFactor, detailAlpha, detailOffsetY, sourceAspectRatio, isClosing, onClose, onReopenFromClosing, inPlaceProgress ->
+                            Box(
+                                modifier = Modifier.fillMaxSize().graphicsLayer {
+                                    val radiusPx = maxBackgroundBlurRadiusPx *
+                                        personBackgroundBlurProgress.value.coerceIn(0f, 1f)
+                                    renderEffect = if (radiusPx > 0.1f) {
+                                        android.graphics.RenderEffect.createBlurEffect(
+                                            radiusPx,
+                                            radiusPx,
+                                            Shader.TileMode.CLAMP,
+                                        ).asComposeRenderEffect()
+                                    } else {
+                                        null
+                                    }
+                                }
+                            ) {
+                                CloudTitleInfoPage(
+                                    title = session.title,
+                                    prefsStore = prefsStore,
+                                    statusText = cloudStatus,
+                                    isResolving = cloudResolving,
+                                    downloads = cloudDownloads,
+                                    keepLine = keepLine,
+                                    downloadProgress = cloudRepository.progress,
+                                    topInset = statusBarTopPadding,
+                                    bottomInset = navBarBottomPadding,
+                                    onBack = onClose,
+                                    personHeroSlots = personHeroSlots,
+                                    hiddenPersonSlotKeys = hiddenPersonSlotKeys,
+                                    isPersonHeroInteractive = isPersonHeroInteractive,
+                                    onOpenPerson = { member, origin -> openPersonHero(member, origin) },
+                                    onPlay = { item, list, slots -> launchShelfVideo(item, list, slots, session.title.card) },
+                                    onRemove = removeFromShelf,
+                                    onDownload = { file ->
+                                        if (DownloadNotifier.needsPermissionAsk(context)) {
+                                            notificationsLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                        coroutineScope.launch { cloudRepository.download(file) }
+                                    },
+                                    onCancelDownload = { file -> coroutineScope.launch { cloudRepository.cancelDownload(file) } },
+                                    onRemoveDownload = { file -> coroutineScope.launch { cloudRepository.removeDownload(file) } },
+                                    onDownloadBatch = { files ->
+                                        if (DownloadNotifier.needsPermissionAsk(context)) {
+                                            notificationsLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                        coroutineScope.launch {
+                                            files.forEach { file -> cloudRepository.download(file) }
+                                        }
+                                    },
+                                    onCancelBatch = { files ->
+                                        coroutineScope.launch {
+                                            files.forEach { file -> cloudRepository.cancelDownload(file) }
+                                        }
+                                    },
+                                    artworkSlot = if (inPlaceProgress != null) null else artworkSlot,
+                                    inPlaceHeroProgress = inPlaceProgress,
+                                    morphOpenFactor = openFactor,
+                                    morphDetailAlpha = detailAlpha,
+                                    morphDetailOffsetY = detailOffsetY,
+                                    morphSourceAspectRatio = sourceAspectRatio,
+                                    isMorphClosing = isClosing,
+                                    onReopenFromClosing = onReopenFromClosing,
+                                )
+                            }
+                        }
+
+                        if (session.origin.inPlaceHero) {
+                            InPlaceHeroOverlay(
+                                sessionId = session.sessionId,
+                                isClosing = session.isClosing,
+                                onBeginDismiss = { beginDismissHero(session.sessionId) },
+                                onFinishDismiss = { finishDismissHero(session.sessionId) },
+                                predictiveBackEnabled = !session.isClosing && activePlayback == null && allPersonHeroSessions.isEmpty(),
+                                modifier = Modifier.zIndex(3f + index),
+                            ) { progress, detailAlpha, detailOffsetY, isClosing, onClose ->
+                                renderTitlePage(
+                                    progress,
+                                    detailAlpha,
+                                    detailOffsetY,
+                                    0f,
+                                    isClosing,
+                                    onClose,
+                                    {},
+                                    progress,
+                                )
+                            }
+                        } else {
+                            FrostedHeroMorphOverlay(
+                                session = FrostedHeroSession(
+                                    itemId = slotKey ?: "title:${session.title.group.key}",
+                                    sourceBounds = session.origin.sourceBounds,
+                                    sourceCornerRadiusPx = session.origin.sourceCornerRadiusPx,
+                                    sessionId = session.sessionId,
+                                    isClosing = session.isClosing,
+                                    reopenTrigger = session.reopenTrigger,
+                                ),
+                                onBeginDismiss = { beginDismissHero(session.sessionId) },
+                                onReopenFromClosing = { reopenClosingHero(session.sessionId) },
+                                onFinishDismiss = { finishDismissHero(session.sessionId) },
+                                predictiveBackEnabled = !session.isClosing && activePlayback == null && allPersonHeroSessions.isEmpty(),
+                                backgroundColor = OneUiBackground,
+                                modifier = Modifier.zIndex(3f + index),
+                            ) { openFactor, detailAlpha, detailOffsetY, sourceAspectRatio, isClosing, onClose, onReopenFromClosing ->
+                                renderTitlePage(
+                                    openFactor,
+                                    detailAlpha,
+                                    detailOffsetY,
+                                    sourceAspectRatio,
+                                    isClosing,
+                                    onClose,
+                                    onReopenFromClosing,
+                                    null,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Circular Artist-style Frosted Jelly hero morph for cast headshots -> PersonPage.
+                allPersonHeroSessions.forEachIndexed { index, session ->
+                    key(session.sessionId) {
+                        val slotKey = session.origin.slotKey
+                        val personArtworkSlot = slotKey?.let { key ->
+                            personHeroSlots.slotFor(key, session.member.photoUrl)
+                        }
+                        FrostedHeroMorphOverlay(
+                            session = FrostedHeroSession(
+                                itemId = slotKey ?: "person:${session.member.personId ?: session.member.name}",
+                                sourceBounds = session.origin.sourceBounds,
+                                sourceCornerRadiusPx = session.origin.sourceCornerRadiusPx,
+                                sessionId = session.sessionId,
+                                isClosing = session.isClosing,
+                                reopenTrigger = session.reopenTrigger,
+                            ),
+                            onBeginDismiss = { beginDismissPersonHero(session.sessionId) },
+                            onReopenFromClosing = { reopenClosingPersonHero(session.sessionId) },
+                            onFinishDismiss = { finishDismissPersonHero(session.sessionId) },
+                            predictiveBackEnabled = !session.isClosing && activePlayback == null,
+                            backgroundColor = OneUiBackground,
+                            modifier = Modifier.zIndex(10f + index),
+                        ) { openFactor, detailAlpha, detailOffsetY, sourceAspectRatio, isClosing, onClose, onReopenFromClosing ->
+                            PersonPage(
+                                member = session.member,
+                                prefsStore = prefsStore,
+                                heldTitles = shelfTitlesSnapshot,
+                                topInset = statusBarTopPadding,
+                                bottomInset = navBarBottomPadding,
+                                onBack = onClose,
+                                onOpenTitle = { held ->
+                                    // Forward, not deeper: the work replaces the title page underneath and
+                                    // the person page leaves, so one back press from the new title lands on
+                                    // the shelf rather than on a filmography nobody asked to return to.
+                                    activePersonHero = null
+                                    closingPersonHeroes = emptyList()
+                                    openHeroTitle(held)
+                                },
+                                artworkSlot = personArtworkSlot,
+                                morphOpenFactor = openFactor,
+                                morphDetailAlpha = detailAlpha,
+                                morphDetailOffsetY = detailOffsetY,
+                                morphSourceAspectRatio = sourceAspectRatio,
+                                isMorphClosing = isClosing,
+                                onReopenFromClosing = onReopenFromClosing,
+                            )
+                        }
+                    }
+                }
+
+                // Portrait-to-landscape hero morph for Continue Watching cards -> HeroVideoPlayerScreen.
+                continueMorph?.let { session ->
+                    key(session.sessionId) {
+                        val slotKey = session.origin.slotKey
+                        val artworkSlot = when {
+                            slotKey != null && session.localVideo != null -> heroSlots.slotForLocal(slotKey, session.localVideo)
+                            slotKey != null -> heroSlots.slotFor(slotKey, session.artUrl)
+                            else -> null
+                        }
+                        if (artworkSlot != null) {
+                            VideoLandscapeMorphOverlay(
+                                session = VideoLandscapeMorphSession(
+                                    itemId = slotKey ?: "continue:${session.sessionId}",
+                                    sourceBounds = session.origin.sourceBounds,
+                                    sourceCornerRadiusPx = session.origin.sourceCornerRadiusPx,
+                                    sessionId = session.sessionId,
+                                    isClosing = session.isClosing,
+                                    startFromOpen = session.startFromOpen,
+                                    expectPortraitOnClose = session.expectPortraitOnClose,
+                                ),
+                                artworkSlot = artworkSlot,
+                                onRequestLandscape = {
+                                    val act = context.findActivity()
+                                    if (act != null) {
+                                        setWindowRotationAnimation(WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT)
+                                        act.window?.let { win ->
+                                            val controller = WindowInsetsControllerCompat(win, win.decorView)
+                                            controller.systemBarsBehavior =
+                                                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                                            controller.hide(WindowInsetsCompat.Type.systemBars())
+                                        }
+                                        act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                    }
+                                },
+                                onFinishOpen = {
+                                    if (continueMorph?.sessionId == session.sessionId && !session.isClosing) {
+                                        activePlayback = session.playback
+                                    }
+                                },
+                                onFinishDismiss = {
+                                    setWindowRotationAnimation(WindowManager.LayoutParams.ROTATION_ANIMATION_ROTATE)
+                                    if (continueMorph?.sessionId == session.sessionId) {
+                                        continueMorph = null
+                                    }
+                                },
+                                modifier = Modifier.zIndex(15f),
+                            )
+                        }
+                    }
                 }
                 }
 
@@ -3428,9 +3891,18 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                     }
 
                     if (!showingTelegramSetup) {
+                        val navBarSlideDistancePx = with(LocalDensity.current) {
+                            (96.dp + navBarBottomPadding).toPx()
+                        }
                         Box(
-                            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .zIndex(20f)
+                                .fillMaxWidth()
                                 .height(92.dp + navBarBottomPadding)
+                                .graphicsLayer {
+                                    alpha = (1f - navBarHideProgress.value).coerceIn(0f, 1f)
+                                }
                                 .background(Brush.verticalGradient(
                                     0f to OneUiBackground.copy(alpha = 0f),
                                     0.25f to OneUiBackground.copy(alpha = 0.28f),
@@ -3438,24 +3910,31 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                     1f to OneUiBackground
                                 ))
                         )
-                        OneUiFloatingBottomBar(
-                            selectedTab = mainTab,
-                            hazeState = jellyHazeState,
-                            backdrop = jellyBackdrop,
-                            onTabSelected = { tab ->
-                                mainTabName = tab.name
-                                libraryPageName = null
-                                shelfTitle = null
-                                openedFolderBucketId = null
-                                openedPlaylistName = null
-                                cloudScreenName = CloudScreen.SHELF.name
-                                isSearchExpanded = false
-                                searchQuery = ""
-                            },
+                        Box(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
+                                .zIndex(21f)
                                 .padding(bottom = 12.dp + navBarBottomPadding)
-                        )
+                                .offset {
+                                    IntOffset(0, (navBarSlideDistancePx * navBarHideProgress.value).roundToInt())
+                                }
+                        ) {
+                            OneUiFloatingBottomBar(
+                                selectedTab = mainTab,
+                                hazeState = jellyHazeState,
+                                backdrop = jellyBackdrop,
+                                onTabSelected = { tab ->
+                                    mainTabName = tab.name
+                                    libraryPageName = null
+                                    activeHero?.let { beginDismissHero(it.sessionId) }
+                                    openedFolderBucketId = null
+                                    openedPlaylistName = null
+                                    cloudScreenName = CloudScreen.SHELF.name
+                                    isSearchExpanded = false
+                                    searchQuery = ""
+                                }
+                            )
+                        }
                     }
 
                     // The offer floats above the capsule rather than joining the scroll: glass is only
@@ -3465,7 +3944,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                     updateOffer?.let { offered ->
                         UpdateCard(
                             visible = !updateDismissed && !showingBrowser && !showingTelegramSetup &&
-                                shelfTitle == null,
+                                !detailsVisible,
                             release = offered,
                             download = updateDownload,
                             hazeState = jellyHazeState,
@@ -3488,97 +3967,6 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                 .padding(horizontal = 20.dp)
                                 .padding(bottom = 116.dp + navBarBottomPadding)
                         )
-                    }
-
-                    // The page a shelf poster opens. It sits over everything, including the bar,
-                    // because the reference page carries its own back arrow and owns the whole screen.
-                    // It arrives the way a detail screen arrives in the reference app: pushed in from the
-                    // right on the smooth-deceleration curve while the shelf behind it dims and recedes,
-                    // and it leaves back the way it came.
-                    AnimatedVisibility(
-                        visible = shelfTitle != null,
-                        enter = fadeIn(tween(400)) +
-                            slideInHorizontally(tween(600, easing = DetailPushEase)) { it },
-                        exit = fadeOut(tween(400)) +
-                            slideOutHorizontally(tween(600, easing = DetailPushEase)) { it },
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        (shelfTitle ?: lastShelfTitle)?.let { opened ->
-                            Box(
-                                modifier = Modifier.fillMaxSize().graphicsLayer {
-                                    scaleX = 1f - 0.06f * infoRecede
-                                    scaleY = 1f - 0.06f * infoRecede
-                                    alpha = 1f - infoDim
-                                }
-                            ) {
-                                CloudTitleInfoPage(
-                                    title = opened,
-                                    prefsStore = prefsStore,
-                                    statusText = cloudStatus,
-                                    isResolving = cloudResolving,
-                                    downloads = cloudDownloads,
-                                    keepLine = keepLine,
-                                    downloadProgress = cloudRepository.progress,
-                                    topInset = statusBarTopPadding,
-                                    bottomInset = navBarBottomPadding,
-                                    onBack = { shelfTitle = null },
-                                    onOpenPerson = { member -> personPage = member },
-                                    onPlay = { item, list, slots -> launchShelfVideo(item, list, slots, opened.card) },
-                                    onRemove = removeFromShelf,
-                                    onDownload = { file ->
-                                        if (DownloadNotifier.needsPermissionAsk(context)) {
-                                            notificationsLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                                        }
-                                        coroutineScope.launch { cloudRepository.download(file) }
-                                    },
-                                    onCancelDownload = { file -> coroutineScope.launch { cloudRepository.cancelDownload(file) } },
-                                    onRemoveDownload = { file -> coroutineScope.launch { cloudRepository.removeDownload(file) } },
-                                    onDownloadBatch = { files ->
-                                        if (DownloadNotifier.needsPermissionAsk(context)) {
-                                            notificationsLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                                        }
-                                        coroutineScope.launch {
-                                            files.forEach { file -> cloudRepository.download(file) }
-                                        }
-                                    },
-                                    onCancelBatch = { files ->
-                                        coroutineScope.launch {
-                                            files.forEach { file -> cloudRepository.cancelDownload(file) }
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                    }
-
-                    // A cast headshot opens the person behind it, pushed over the title page on the same
-                    // curve and the same recede. It is the third level of the same stack, so it leaves the
-                    // way it came and lands on the title whose cast was tapped.
-                    AnimatedVisibility(
-                        visible = personPage != null,
-                        enter = fadeIn(tween(400)) +
-                            slideInHorizontally(tween(600, easing = DetailPushEase)) { it },
-                        exit = fadeOut(tween(400)) +
-                            slideOutHorizontally(tween(600, easing = DetailPushEase)) { it },
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        (personPage ?: lastPersonPage)?.let { member ->
-                            PersonPage(
-                                member = member,
-                                prefsStore = prefsStore,
-                                heldTitles = shelfTitlesSnapshot,
-                                topInset = statusBarTopPadding,
-                                bottomInset = navBarBottomPadding,
-                                onBack = { personPage = null },
-                                onOpenTitle = { held ->
-                                    // Forward, not deeper: the work replaces the title page underneath and
-                                    // the person page leaves, so one back press from the new title lands on
-                                    // the shelf rather than on a filmography nobody asked to return to.
-                                    personPage = null
-                                    shelfTitle = held
-                                }
-                            )
-                        }
                     }
                 }
             } else {
@@ -3627,7 +4015,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                                 refusedCopies = currentPlayback.refusedCopies + currentPlayback.video.id
                             )
                         },
-                        onDismiss = { activePlayback = null }
+                        onDismiss = { dismissPlayback() }
                     )
                 }
             }
@@ -4042,7 +4430,10 @@ private fun CloudTabContent(
     playerAnimatedVisibilityScope: AnimatedVisibilityScope,
     onScreenChange: (CloudScreen) -> Unit,
     onBack: () -> Unit,
-    onOpenShelfTitle: (ShelfTitle) -> Unit,
+    heroSlots: HeroArtworkSlotRegistry,
+    hiddenHeroSlotKeys: Set<String>,
+    isHeroInteractive: Boolean,
+    onOpenShelfTitle: (ShelfTitle, HeroLaunchOrigin) -> Unit,
     onOpenPlaylist: (String) -> Unit,
     onLongPressCustomPlaylist: (String) -> Unit,
     onCreatePlaylistClick: () -> Unit,
@@ -4125,6 +4516,9 @@ private fun CloudTabContent(
         morphingVideoKey = morphingVideoKey,
         sharedTransitionScope = sharedTransitionScope,
         playerAnimatedVisibilityScope = playerAnimatedVisibilityScope,
+        heroSlots = heroSlots,
+        hiddenHeroSlotKeys = hiddenHeroSlotKeys,
+        isHeroInteractive = isHeroInteractive,
         onShelfTitleOpen = onOpenShelfTitle,
         onCloudVideoClick = onCloudVideoClick,
         onShelfPlay = onShelfPlay
@@ -4152,8 +4546,7 @@ private fun CloudTabContent(
         )
         else -> CloudShelfGrid(
             repository = repository,
-            grid = grid,
-            onOpenPlaylists = { onScreenChange(CloudScreen.PLAYLISTS) }
+            grid = grid
         )
     }
 }
@@ -4171,7 +4564,10 @@ private class CloudGridArgs(
     val morphingVideoKey: String?,
     val sharedTransitionScope: SharedTransitionScope,
     val playerAnimatedVisibilityScope: AnimatedVisibilityScope,
-    val onShelfTitleOpen: (ShelfTitle) -> Unit,
+    val heroSlots: HeroArtworkSlotRegistry,
+    val hiddenHeroSlotKeys: Set<String>,
+    val isHeroInteractive: Boolean,
+    val onShelfTitleOpen: (ShelfTitle, HeroLaunchOrigin) -> Unit,
     val onCloudVideoClick: (CloudVideoItem, List<CloudVideoItem>) -> Unit,
     /**
      * Open a whole work straight into the player, which is what the Continue Watching row does: the
@@ -4193,8 +4589,7 @@ private class CloudGridArgs(
 @Composable
 private fun CloudShelfGrid(
     repository: CloudRepository,
-    grid: CloudGridArgs,
-    onOpenPlaylists: () -> Unit
+    grid: CloudGridArgs
 ) {
     val videosByChat by repository.videos.collectAsState()
     val thumbnails by repository.thumbnails.collectAsState()
@@ -4353,6 +4748,7 @@ private fun CloudShelfGrid(
     LazyVerticalGrid(
         state = grid.gridState,
         columns = GridCells.Fixed(grid.columns),
+        userScrollEnabled = grid.isHeroInteractive,
         modifier = Modifier.physicsBounceOverscroll().fillMaxSize(),
         contentPadding = PaddingValues(
             start = 14.dp,
@@ -4370,7 +4766,6 @@ private fun CloudShelfGrid(
         item(key = "shelf_actions", span = { GridItemSpan(maxLineSpan) }) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CloudPill(text = "Add from Telegram", onClick = handOffToTelegram)
-                CloudPill(text = "On-device playlists", onClick = onOpenPlaylists)
             }
         }
 
@@ -4523,6 +4918,17 @@ private fun LazyGridScope.shelfSection(
             0f
         }
         val prefix = "cloud_${representative.chatId}"
+        val shelfTitle = ShelfTitle(
+            group = group,
+            parts = group.parts.mapNotNull { videoById[it.id] },
+            representative = representative,
+            card = card
+        )
+        val slotKey = "manage:$header:${group.key}"
+        val artUrl = rememberShelfArtUrl(shelfTitle, grid.prefsStore)
+        val artworkSlot = grid.heroSlots.slotFor(slotKey, artUrl)
+        var cardCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+        val cornerRadiusPx = with(LocalDensity.current) { 22.dp.toPx() }
         VideoFileCard(
             video = group.toShelfCard(representative, card),
             sharedKeyPrefix = prefix,
@@ -4534,14 +4940,19 @@ private fun LazyGridScope.shelfSection(
             inlineThumbnail = inlineThumb,
             posterUrl = card?.posterUrl,
             downloadFraction = progressByFile[representative.fileId]?.fraction,
+            heroArtworkSlot = artworkSlot,
+            isHeroHidden = slotKey in grid.hiddenHeroSlotKeys,
+            isInteractive = grid.isHeroInteractive,
+            onArtworkPositioned = { cardCoordinates = it },
             onClick = {
+                val bounds = cardCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot()
                 grid.onShelfTitleOpen(
-                    ShelfTitle(
-                        group = group,
-                        parts = group.parts.mapNotNull { videoById[it.id] },
-                        representative = representative,
-                        card = card
-                    )
+                    shelfTitle,
+                    if (bounds != null) {
+                        HeroLaunchOrigin(slotKey, bounds, cornerRadiusPx)
+                    } else {
+                        HeroLaunchOrigin(sourceCornerRadiusPx = cornerRadiusPx)
+                    }
                 )
             },
             onLongClick = {}
@@ -5165,6 +5576,96 @@ private fun DownloadCircleTarget(
  * arrow in its own floating glass. The picture is the card's own: the shelf
  * and this page wear the same shot, so the push carries no change of artwork across it.
  */
+/**
+ * Dedicated in-place hero transition for Home's featured hero banner (`View Details`), where the
+ * artwork and wordmark remain in the same place while the detail controls and body animate in/out.
+ */
+@Composable
+private fun InPlaceHeroOverlay(
+    sessionId: Long,
+    isClosing: Boolean,
+    onBeginDismiss: () -> Unit,
+    onFinishDismiss: () -> Unit,
+    predictiveBackEnabled: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable (
+        progress: () -> Float,
+        detailAlpha: () -> Float,
+        detailOffsetY: () -> Float,
+        isClosing: Boolean,
+        onClose: () -> Unit,
+    ) -> Unit,
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val detailSlidePx = remember(density) { with(density) { 28.dp.toPx() } }
+    val reduceMotion = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) == 0f
+        }.getOrDefault(false)
+    }
+
+    val progressAnim = remember(sessionId) { Animatable(0f) }
+
+    LaunchedEffect(sessionId, isClosing, reduceMotion) {
+        if (!isClosing) {
+            if (reduceMotion) {
+                progressAnim.snapTo(1f)
+            } else {
+                progressAnim.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 320f),
+                )
+            }
+        } else {
+            if (reduceMotion) {
+                progressAnim.snapTo(0f)
+            } else {
+                progressAnim.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(dampingRatio = 0.9f, stiffness = 360f),
+                )
+            }
+            onFinishDismiss()
+        }
+    }
+
+    PredictiveBackHandler(enabled = predictiveBackEnabled && !isClosing) { progressFlow ->
+        try {
+            progressFlow.collect { backEvent ->
+                progressAnim.snapTo((1f - backEvent.progress * 0.65f).coerceIn(0.15f, 1f))
+            }
+            withContext(NonCancellable) {
+                onBeginDismiss()
+            }
+        } catch (_: CancellationException) {
+            if (reduceMotion) {
+                progressAnim.snapTo(1f)
+            } else {
+                progressAnim.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(dampingRatio = 0.85f, stiffness = 340f),
+                )
+            }
+        }
+    }
+
+    val progressProvider: () -> Float = { progressAnim.value.coerceIn(0f, 1f) }
+    val detailAlphaProvider: () -> Float = {
+        val p = progressAnim.value.coerceIn(0f, 1f)
+        ((p - 0.18f) / 0.82f).coerceIn(0f, 1f)
+    }
+    val detailOffsetYProvider: () -> Float = { (1f - detailAlphaProvider()) * detailSlidePx }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        content(progressProvider, detailAlphaProvider, detailOffsetYProvider, isClosing, onBeginDismiss)
+    }
+}
+
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
 private fun CloudTitleInfoPage(
@@ -5178,14 +5679,25 @@ private fun CloudTitleInfoPage(
     topInset: Dp,
     bottomInset: Dp,
     onBack: () -> Unit,
-    onOpenPerson: (CastMember) -> Unit = {},
+    personHeroSlots: HeroArtworkSlotRegistry? = null,
+    hiddenPersonSlotKeys: Set<String> = emptySet(),
+    isPersonHeroInteractive: Boolean = true,
+    onOpenPerson: (CastMember, HeroLaunchOrigin) -> Unit = { _, _ -> },
     onPlay: (Playable, List<Playable>, List<List<Long>>) -> Unit,
     onRemove: (ShelfTitle) -> Unit,
     onDownload: (CloudVideoItem) -> Unit,
     onCancelDownload: (CloudVideoItem) -> Unit,
     onRemoveDownload: (CloudVideoItem) -> Unit,
     onDownloadBatch: (List<CloudVideoItem>) -> Unit = { files -> files.forEach { onDownload(it) } },
-    onCancelBatch: (List<CloudVideoItem>) -> Unit = { files -> files.forEach { onCancelDownload(it) } }
+    onCancelBatch: (List<CloudVideoItem>) -> Unit = { files -> files.forEach { onCancelDownload(it) } },
+    artworkSlot: FrostedHeroArtworkSlot? = null,
+    inPlaceHeroProgress: (() -> Float)? = null,
+    morphOpenFactor: () -> Float = { 1f },
+    morphDetailAlpha: () -> Float = { 1f },
+    morphDetailOffsetY: () -> Float = { 0f },
+    morphSourceAspectRatio: Float = 0f,
+    isMorphClosing: Boolean = false,
+    onReopenFromClosing: () -> Unit = {},
 ) {
     // The card arrives with the tap, so it is a snapshot; the store is the live one, and this page
     // starts a lookup of its own. Everything the page says about the work is read through [shown],
@@ -5362,6 +5874,12 @@ private fun CloudTitleInfoPage(
     var showSeriesDownloadSheet by remember(title) { mutableStateOf(false) }
 
     val heroPx = with(LocalDensity.current) { heroHeight.toPx() }
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
+    val morphArtworkHeight = if (artworkSlot != null && morphSourceAspectRatio > 0f) {
+        maxOf(heroHeight, screenWidthDp * morphSourceAspectRatio)
+    } else {
+        heroHeight
+    }
     val featherPx = with(LocalDensity.current) { INFO_HERO_FEATHER_DP.dp.toPx() }
     val seamPx = with(LocalDensity.current) { 3.dp.toPx() }
     val heroPull = remember { Animatable(0f) }
@@ -5381,7 +5899,16 @@ private fun CloudTitleInfoPage(
             modifier = Modifier
                 .fillMaxSize()
                 .jellySource(hazeState = pageHaze, backdrop = pageBackdrop)
-                .background(OneUiBackground)
+                .let { base ->
+                    val p = inPlaceHeroProgress
+                    if (p != null) {
+                        base.drawBehind {
+                            drawRect(OneUiBackground, alpha = (p() / 0.45f).coerceIn(0f, 1f))
+                        }
+                    } else {
+                        base.background(OneUiBackground)
+                    }
+                }
         ) {
             // The picture lives outside the scrolling column, exactly as it does on the collection home.
             // The bounce overscroll translates the whole column — wordmark, metadata and pill ride it
@@ -5392,32 +5919,38 @@ private fun CloudTitleInfoPage(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .fillMaxWidth()
-                    .height(heroHeight)
+                    .height(morphArtworkHeight)
                     .graphicsLayer {
                         clip = true
                         val travel = scrollState.value
-                        translationY = -travel * INFO_ARTWORK_PARALLAX
-                        alpha = (1f - travel / collapsePx).coerceIn(0f, 1f)
+                        translationY = if (isMorphClosing) 0f else -travel * INFO_ARTWORK_PARALLAX
+                        val scrollAlpha = if (isMorphClosing) 1f else (1f - travel / collapsePx).coerceIn(0f, 1f)
+                        val revealAlpha = inPlaceHeroProgress?.let { (it() / 0.25f).coerceIn(0f, 1f) } ?: 1f
+                        alpha = scrollAlpha * revealAlpha
                     }
             ) {
-                // The home hero's framing, to the pixel: same frame, same 1.18 overzoom. The picture and its
-                // frame translate together now that the layer is pinned, so the old oversized-and-lifted box
-                // bought no headroom at all — it only asked Crop to fit a taller destination, which printed
-                // this same film noticeably tighter than the page above it.
-                val picture = art
-                if (picture != null) {
-                    Image(
-                        bitmap = picture.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize().graphicsLayer { scaleX = 1.18f; scaleY = 1.18f }
-                    )
+                if (artworkSlot != null) {
+                    artworkSlot(morphOpenFactor)
                 } else {
-                    PlaceholderThumbnailBox(modifier = Modifier.fillMaxSize())
+                    // The home hero's framing, to the pixel: same frame, same 1.18 overzoom. The picture and its
+                    // frame translate together now that the layer is pinned, so the old oversized-and-lifted box
+                    // bought no headroom at all — it only asked Crop to fit a taller destination, which printed
+                    // this same film noticeably tighter than the page above it.
+                    val picture = art
+                    if (picture != null) {
+                        Image(
+                            bitmap = picture.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize().graphicsLayer { scaleX = 1.18f; scaleY = 1.18f }
+                        )
+                    } else {
+                        PlaceholderThumbnailBox(modifier = Modifier.fillMaxSize())
+                    }
+                    // The scrim rides the picture, not the column, so the shade a white wordmark sits on stays
+                    // where the artwork is rather than sliding off it.
+                    Box(modifier = Modifier.fillMaxSize().background(HeroScrim))
                 }
-                // The scrim rides the picture, not the column, so the shade a white wordmark sits on stays
-                // where the artwork is rather than sliding off it.
-                Box(modifier = Modifier.fillMaxSize().background(HeroScrim))
             }
 
             // The home hero's cover sheet, same recipe: page colour feathered in over the last 64 dp and
@@ -5428,6 +5961,11 @@ private fun CloudTitleInfoPage(
                 modifier = Modifier
                     .graphicsLayer {
                         translationY = heroPx - scrollState.value + heroPull.value.coerceAtMost(0f) - seamPx - featherPx
+                        val inPlace = inPlaceHeroProgress
+                        when {
+                            artworkSlot != null -> alpha = morphOpenFactor().coerceIn(0f, 1f)
+                            inPlace != null -> alpha = (inPlace() / 0.45f).coerceIn(0f, 1f)
+                        }
                     }
                     .fillMaxSize()
             ) {
@@ -5435,23 +5973,50 @@ private fun CloudTitleInfoPage(
                 Box(modifier = Modifier.fillMaxWidth().weight(1f).background(OneUiBackground))
             }
 
-            Column(
-                modifier = Modifier
+            val pageScrollModifier = if (!isMorphClosing) {
+                Modifier
                     .physicsBounceOverscroll(displacement = heroPull)
                     .fillMaxSize()
                     .verticalScroll(scrollState)
+            } else {
+                Modifier.fillMaxSize()
+            }
+            Column(
+                modifier = pageScrollModifier
             ) {
                 // The hero's slot in the column carries only what the stretch is meant to move. It comes in
                 // a beat after the picture, so the hero reads as a still first and then starts talking.
-                Box(modifier = Modifier.fillMaxWidth().height(heroHeight)) {
+                val heroSlotClick = if (isMorphClosing) {
+                    Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onReopenFromClosing,
+                    )
+                } else {
+                    Modifier
+                }
+                Box(modifier = Modifier.fillMaxWidth().height(heroHeight).then(heroSlotClick)) {
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                             .padding(start = 24.dp, end = 24.dp)
                             .graphicsLayer {
-                                alpha = contentReveal.value
-                                translationY = (1f - contentReveal.value) * revealRisePx
+                                val inPlace = inPlaceHeroProgress
+                                when {
+                                    artworkSlot != null -> {
+                                        alpha = morphDetailAlpha()
+                                        translationY = morphDetailOffsetY()
+                                    }
+                                    inPlace != null -> {
+                                        alpha = (inPlace() / 0.22f).coerceIn(0f, 1f)
+                                        translationY = 0f
+                                    }
+                                    else -> {
+                                        alpha = contentReveal.value
+                                        translationY = (1f - contentReveal.value) * revealRisePx
+                                    }
+                                }
                             },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -5489,7 +6054,13 @@ private fun CloudTitleInfoPage(
                         )
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.graphicsLayer {
+                                if (inPlaceHeroProgress != null) {
+                                    alpha = morphDetailAlpha()
+                                    translationY = morphDetailOffsetY() * 0.45f
+                                }
+                            }
                         ) {
                             CollectionPill(
                                 modifier = Modifier.width(158.dp).height(56.dp),
@@ -5603,7 +6174,16 @@ private fun CloudTitleInfoPage(
                 // same slot Home takes, on a key that belongs to this title alone, so a title opened a
                 // second time opens already filled.
                 val arrivalKey = "info:${title.group.key}"
-                Column(modifier = Modifier.padding(horizontal = 18.dp)) {
+                Column(
+                    modifier = Modifier
+                        .padding(horizontal = 18.dp)
+                        .graphicsLayer {
+                            if (artworkSlot != null || inPlaceHeroProgress != null) {
+                                alpha = morphDetailAlpha()
+                                translationY = morphDetailOffsetY()
+                            }
+                        }
+                ) {
                     val genreLine = detail?.genres?.joinToString("   ·   ")
                     if (!genreLine.isNullOrBlank()) {
                         StaggeredListItem(0, "$arrivalKey:genres") {
@@ -5672,7 +6252,14 @@ private fun CloudTitleInfoPage(
                             StaggeredListItem(6, "$arrivalKey:cast") {
                                 Column {
                                     InfoSectionHeading("Cast")
-                                    InfoCastRail(info, onOpenPerson)
+                                    InfoCastRail(
+                                        titleKey = title.group.key,
+                                        detail = info,
+                                        personHeroSlots = personHeroSlots,
+                                        hiddenPersonSlotKeys = hiddenPersonSlotKeys,
+                                        isPersonHeroInteractive = isPersonHeroInteractive,
+                                        onOpenPerson = onOpenPerson,
+                                    )
                                 }
                             }
                         }
@@ -5740,11 +6327,17 @@ private fun CloudTitleInfoPage(
         // by the artwork's own exit, so it never outshines the picture it is standing under.
         val scrimBandHeight = topInset + 18.dp
         val statusBarFraction = (topInset / scrimBandHeight).coerceIn(0.05f, 0.85f)
+        if (!isMorphClosing) {
         Box(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .fillMaxWidth()
                 .height(scrimBandHeight)
+                .graphicsLayer {
+                    if (artworkSlot != null || inPlaceHeroProgress != null) {
+                        alpha = morphDetailAlpha()
+                    }
+                }
                 .background(Brush.verticalGradient(
                     0f to OneUiBackground.copy(alpha = 0.88f * topScrim),
                     statusBarFraction to OneUiBackground.copy(alpha = 0.74f * topScrim),
@@ -5761,6 +6354,13 @@ private fun CloudTitleInfoPage(
         // same way back. Direction decides when it goes, never position, so a fling coasting past a
         // point cannot bring it back on its own.
         val actionsStanding = rememberHeaderActionsVisible(scrollState)
+        val hasHeroTransition = artworkSlot != null || inPlaceHeroProgress != null
+        val backMorphSettled by remember(artworkSlot, inPlaceHeroProgress, isMorphClosing) {
+            derivedStateOf {
+                !hasHeroTransition ||
+                    (!isMorphClosing && (inPlaceHeroProgress?.invoke() ?: morphOpenFactor()) >= 0.99f)
+            }
+        }
         AnimatedVisibility(
             visible = actionsStanding,
             enter = fadeIn(spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessLow)) +
@@ -5784,6 +6384,16 @@ private fun CloudTitleInfoPage(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(start = 14.dp, top = topInset + 10.dp)
+                .graphicsLayer {
+                    if (hasHeroTransition) {
+                        val a = morphDetailAlpha()
+                        alpha = a
+                        val s = 0.78f + 0.22f * a
+                        scaleX = s
+                        scaleY = s
+                        translationY = morphDetailOffsetY()
+                    }
+                }
         ) {
             val backSource = remember { MutableInteractionSource() }
             Box(
@@ -5792,7 +6402,11 @@ private fun CloudTitleInfoPage(
                     .size(44.dp)
                     .jelly(backSource, scaleDownTo = 0.88f)
                     .clip(CircleShape)
-                    .jellyGlass(hazeState = pageHaze, backdrop = pageBackdrop, shape = CircleShape)
+                    .jellyGlass(
+                        hazeState = if (backMorphSettled) pageHaze else null,
+                        backdrop = if (backMorphSettled) pageBackdrop else null,
+                        shape = CircleShape
+                    )
                     // Without an edge the circle disappears into the black page, exactly like the bar did.
                     .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
                     .clickable(
@@ -5811,6 +6425,7 @@ private fun CloudTitleInfoPage(
                     modifier = Modifier.size(22.dp)
                 )
             }
+        }
         }
 
         // Every copy of one episode. An episode row can show only one size, so the pile behind it needs
@@ -6346,7 +6961,15 @@ private fun InfoSectionHeading(text: String) {
 }
 
 @Composable
-private fun InfoCastRail(detail: TitleDetail, onOpenPerson: (CastMember) -> Unit) {
+private fun InfoCastRail(
+    titleKey: String,
+    detail: TitleDetail,
+    personHeroSlots: HeroArtworkSlotRegistry?,
+    hiddenPersonSlotKeys: Set<String>,
+    isPersonHeroInteractive: Boolean,
+    onOpenPerson: (CastMember, HeroLaunchOrigin) -> Unit,
+) {
+    val defaultCornerPx = with(LocalDensity.current) { 31.dp.toPx() }
     Row(
         horizontalArrangement = Arrangement.spacedBy(14.dp),
         modifier = Modifier
@@ -6355,23 +6978,56 @@ private fun InfoCastRail(detail: TitleDetail, onOpenPerson: (CastMember) -> Unit
             .horizontalScroll(rememberScrollState())
     ) {
         detail.cast.forEach { member ->
+            val slotKey = "cast:$titleKey:${member.personId ?: member.name}"
+            val avatarSlot = personHeroSlots?.slotFor(slotKey, member.photoUrl)
+            val isHidden = slotKey in hiddenPersonSlotKeys
+            var avatarCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+            val clickModifier = if (isPersonHeroInteractive) {
+                Modifier.jellyClick(role = Role.Button, onClickLabel = "About ${member.name}") {
+                    AppHaptics.click()
+                    val bounds = avatarCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot()
+                    val cornerRadiusPx = bounds?.let { it.width / 2f } ?: defaultCornerPx
+                    onOpenPerson(
+                        member,
+                        if (bounds != null) {
+                            HeroLaunchOrigin(
+                                slotKey = slotKey,
+                                sourceBounds = bounds,
+                                sourceCornerRadiusPx = cornerRadiusPx,
+                            )
+                        } else {
+                            HeroLaunchOrigin(sourceCornerRadiusPx = cornerRadiusPx)
+                        }
+                    )
+                }
+            } else {
+                Modifier
+            }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .width(78.dp)
-                    .jellyClick(role = Role.Button, onClickLabel = "About ${member.name}") {
-                        AppHaptics.click()
-                        onOpenPerson(member)
-                    }
+                    .then(clickModifier)
             ) {
-                ArtSlot(
-                    art = rememberCachedArt(member.photoUrl, 170),
-                    contentDescription = member.name,
+                Box(
                     modifier = Modifier
                         .size(62.dp)
                         .clip(CircleShape)
                         .background(OneUiTextSecondary.copy(alpha = 0.14f))
-                )
+                        .onGloballyPositioned { avatarCoordinates = it }
+                ) {
+                    if (avatarSlot != null) {
+                        if (!isHidden) {
+                            avatarSlot { 0f }
+                        }
+                    } else {
+                        ArtSlot(
+                            art = rememberCachedArt(member.photoUrl, 170),
+                            contentDescription = member.name,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
                 Text(
                     text = member.name,
                     fontSize = 11.sp,
@@ -7857,13 +8513,26 @@ private fun PersonPage(
     topInset: Dp,
     bottomInset: Dp,
     onBack: () -> Unit,
-    onOpenTitle: (ShelfTitle) -> Unit
+    onOpenTitle: (ShelfTitle) -> Unit,
+    artworkSlot: FrostedHeroArtworkSlot? = null,
+    morphOpenFactor: () -> Float = { 1f },
+    morphDetailAlpha: () -> Float = { 1f },
+    morphDetailOffsetY: () -> Float = { 0f },
+    morphSourceAspectRatio: Float = 0f,
+    isMorphClosing: Boolean = false,
+    onReopenFromClosing: () -> Unit = {},
 ) {
     val lookup = PersonDetailFetch(member.personId, member.name, prefsStore)
     val person = lookup.detail
     val fetching = person == null && !lookup.settled
     val gridState = rememberLazyGridState()
     val heroHeight = rememberCollectionHeroHeight()
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
+    val morphArtworkHeight = if (artworkSlot != null && morphSourceAspectRatio > 0f) {
+        maxOf(heroHeight, screenWidthDp * morphSourceAspectRatio)
+    } else {
+        heroHeight
+    }
     val heroPx = with(LocalDensity.current) { heroHeight.toPx() }
     val collapsePx = heroPx * INFO_HERO_COLLAPSE_FRACTION
     val featherPx = with(LocalDensity.current) { INFO_HERO_FEATHER_DP.dp.toPx() }
@@ -7911,6 +8580,14 @@ private fun PersonPage(
 
     val pageHaze = remember { HazeState() }
     val pageBackdrop = rememberLayerBackdrop()
+    val detailRevealModifier = if (artworkSlot != null) {
+        Modifier.graphicsLayer {
+            alpha = morphDetailAlpha()
+            translationY = morphDetailOffsetY()
+        }
+    } else {
+        Modifier
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Box(
@@ -7919,41 +8596,47 @@ private fun PersonPage(
                 .jellySource(hazeState = pageHaze, backdrop = pageBackdrop)
                 .background(OneUiBackground)
         ) {
-            // The face is the hero, blurred and overzoomed the way a title's wide shot is: the page
-            // opens on a person rather than on a wall of text, and the crisp headshot below is the
-            // same photograph seen clearly.
+            // When launched via the circular cast hero morph, the cast avatar itself expands into the
+            // full-bleed hero portrait; otherwise the blurred face stands in behind a crisp headshot.
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .fillMaxWidth()
-                    .height(heroHeight)
+                    .height(morphArtworkHeight)
                     .graphicsLayer {
                         clip = true
-                        translationY = -travel * INFO_ARTWORK_PARALLAX
-                        alpha = (1f - travel / collapsePx).coerceIn(0f, 1f)
+                        translationY = if (isMorphClosing) 0f else -travel * INFO_ARTWORK_PARALLAX
+                        alpha = if (isMorphClosing) 1f else (1f - travel / collapsePx).coerceIn(0f, 1f)
                     }
             ) {
-                val picture = face
-                if (picture != null) {
-                    Image(
-                        bitmap = picture.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .blur(48.dp)
-                            .graphicsLayer { scaleX = 1.18f; scaleY = 1.18f }
-                    )
+                if (artworkSlot != null) {
+                    artworkSlot(morphOpenFactor)
                 } else {
-                    PlaceholderThumbnailBox(modifier = Modifier.fillMaxSize())
+                    val picture = face
+                    if (picture != null) {
+                        Image(
+                            bitmap = picture.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .blur(48.dp)
+                                .graphicsLayer { scaleX = 1.18f; scaleY = 1.18f }
+                        )
+                    } else {
+                        PlaceholderThumbnailBox(modifier = Modifier.fillMaxSize())
+                    }
+                    Box(modifier = Modifier.fillMaxSize().background(HeroScrim))
                 }
-                Box(modifier = Modifier.fillMaxSize().background(HeroScrim))
             }
 
             Column(
                 modifier = Modifier
                     .graphicsLayer {
                         translationY = heroPx - travel + pull.value.coerceAtMost(0f) - seamPx - featherPx
+                        if (artworkSlot != null) {
+                            alpha = morphOpenFactor().coerceIn(0f, 1f)
+                        }
                     }
                     .fillMaxSize()
             ) {
@@ -7961,45 +8644,65 @@ private fun PersonPage(
                 Box(modifier = Modifier.fillMaxWidth().weight(1f).background(OneUiBackground))
             }
 
+            val gridScrollModifier = if (!isMorphClosing) {
+                Modifier.physicsBounceOverscroll(displacement = pull).fillMaxSize()
+            } else {
+                Modifier.fillMaxSize()
+            }
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
                 state = gridState,
-                modifier = Modifier
-                    .physicsBounceOverscroll(displacement = pull)
-                    .fillMaxSize(),
+                userScrollEnabled = !isMorphClosing,
+                modifier = gridScrollModifier,
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 36.dp + bottomInset),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    Box(modifier = Modifier.fillMaxWidth().height(heroHeight)) {
+                    val heroSlotClick = if (isMorphClosing) {
+                        Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onReopenFromClosing,
+                        )
+                    } else {
+                        Modifier
+                    }
+                    Box(modifier = Modifier.fillMaxWidth().height(heroHeight).then(heroSlotClick)) {
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
                                 .padding(start = 24.dp, end = 24.dp)
                                 .graphicsLayer {
-                                    alpha = contentReveal.value
-                                    translationY = (1f - contentReveal.value) * revealRisePx
+                                    if (artworkSlot != null) {
+                                        alpha = morphDetailAlpha()
+                                        translationY = morphDetailOffsetY()
+                                    } else {
+                                        alpha = contentReveal.value
+                                        translationY = (1f - contentReveal.value) * revealRisePx
+                                    }
                                 },
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(116.dp)
-                                    .clip(CircleShape)
-                                    .background(OneUiTextSecondary.copy(alpha = 0.14f))
-                                    .border(2.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                            ) {
-                                if (face != null) {
-                                    ArtSlot(
-                                        art = face,
-                                        contentDescription = member.name,
-                                        modifier = Modifier.fillMaxSize().clip(CircleShape)
-                                    )
-                                } else {
-                                    JellySkeleton()
+                            if (artworkSlot == null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(116.dp)
+                                        .clip(CircleShape)
+                                        .background(OneUiTextSecondary.copy(alpha = 0.14f))
+                                        .border(2.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                ) {
+                                    if (face != null) {
+                                        ArtSlot(
+                                            art = face,
+                                            contentDescription = member.name,
+                                            modifier = Modifier.fillMaxSize().clip(CircleShape)
+                                        )
+                                    } else {
+                                        JellySkeleton()
+                                    }
                                 }
                             }
                             Text(
@@ -8036,14 +8739,14 @@ private fun PersonPage(
                                 fontSize = 13.sp,
                                 color = OneUiTextSecondary,
                                 textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth().padding(top = 18.dp)
+                                modifier = Modifier.fillMaxWidth().then(detailRevealModifier).padding(top = 18.dp)
                             )
                         }
                     }
                 } else if (fetching) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Box(
-                            modifier = Modifier.fillMaxWidth().padding(top = 18.dp),
+                            modifier = Modifier.fillMaxWidth().then(detailRevealModifier).padding(top = 18.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             PersonSkeletonBar(Modifier.width(180.dp).height(12.dp))
@@ -8054,12 +8757,14 @@ private fun PersonPage(
                 val bio = person?.biography?.takeIf { it.isNotBlank() }
                 if (bio != null) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        StaggeredListItem(1, "$arrivalKey:bio") { InfoSynopsis(bio) }
+                        StaggeredListItem(1, "$arrivalKey:bio") {
+                            Box(detailRevealModifier) { InfoSynopsis(bio) }
+                        }
                     }
                 } else if (fetching) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Column(
-                            modifier = Modifier.padding(top = 12.dp),
+                            modifier = detailRevealModifier.padding(top = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             PersonSkeletonBar(Modifier.fillMaxWidth().height(12.dp))
@@ -8071,7 +8776,7 @@ private fun PersonPage(
 
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     StaggeredListItem(2, "$arrivalKey:filmography") {
-                        Column {
+                        Column(detailRevealModifier) {
                             InfoSectionHeading("Filmography")
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -8109,7 +8814,9 @@ private fun PersonPage(
                 }
 
                 if (fetching) {
-                    items(6) { PersonSkeletonCard() }
+                    items(6) {
+                        Box(detailRevealModifier) { PersonSkeletonCard() }
+                    }
                 } else if (shown.isEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Text(
@@ -8120,18 +8827,20 @@ private fun PersonPage(
                             },
                             fontSize = 12.sp,
                             color = OneUiTextSecondary,
-                            modifier = Modifier.padding(top = 12.dp)
+                            modifier = detailRevealModifier.padding(top = 12.dp)
                         )
                     }
                 }
 
                 itemsIndexed(shown, key = { _, credit -> "${credit.id}/${credit.isSeries}" }) { index, credit ->
                     StaggeredListItem(index, "$arrivalKey:credit:${credit.id}/${credit.isSeries}") {
-                        PersonCreditCard(
-                            credit = credit,
-                            held = heldByKey[credit.id to credit.isSeries],
-                            onOpenTitle = onOpenTitle
-                        )
+                        Box(detailRevealModifier) {
+                            PersonCreditCard(
+                                credit = credit,
+                                held = heldByKey[credit.id to credit.isSeries],
+                                onOpenTitle = onOpenTitle
+                            )
+                        }
                     }
                 }
             }
@@ -8144,6 +8853,11 @@ private fun PersonPage(
                 .align(Alignment.TopStart)
                 .fillMaxWidth()
                 .height(scrimBandHeight)
+                .graphicsLayer {
+                    if (artworkSlot != null) {
+                        alpha = morphDetailAlpha()
+                    }
+                }
                 .background(Brush.verticalGradient(
                     0f to OneUiBackground.copy(alpha = 0.88f * topScrim),
                     statusBarFraction to OneUiBackground.copy(alpha = 0.74f * topScrim),
@@ -8151,16 +8865,33 @@ private fun PersonPage(
                 ))
         )
 
+        val backMorphSettled by remember(artworkSlot, isMorphClosing) {
+            derivedStateOf { artworkSlot == null || (!isMorphClosing && morphOpenFactor() >= 0.99f) }
+        }
         val backSource = remember { MutableInteractionSource() }
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(start = 14.dp, top = topInset + 10.dp)
+                .graphicsLayer {
+                    if (artworkSlot != null) {
+                        val a = morphDetailAlpha()
+                        alpha = a
+                        val s = 0.78f + 0.22f * a
+                        scaleX = s
+                        scaleY = s
+                        translationY = morphDetailOffsetY()
+                    }
+                }
                 .size(44.dp)
                 .jelly(backSource, scaleDownTo = 0.88f)
                 .clip(CircleShape)
-                .jellyGlass(hazeState = pageHaze, backdrop = pageBackdrop, shape = CircleShape)
+                .jellyGlass(
+                    hazeState = if (backMorphSettled) pageHaze else null,
+                    backdrop = if (backMorphSettled) pageBackdrop else null,
+                    shape = CircleShape
+                )
                 .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
                 .clickable(
                     interactionSource = backSource,
@@ -9169,22 +9900,22 @@ private fun SettingsContent(
                                 )
                             }
                         }
-                        Slider(
-                            value = prefsStore.doubleTapSeekSeconds.toFloat(),
-                            onValueChange = { newVal ->
-                                val snapped = (kotlin.math.round(newVal / 5f) * 5f).toInt().coerceIn(5, 20)
+                        val seekStopValues = listOf(5, 10, 15, 20)
+                        val seekStopLabels = listOf("5s", "10s", "15s", "20s")
+                        val seekStopIndex = seekStopValues.indexOf(prefsStore.doubleTapSeekSeconds)
+                            .takeIf { it >= 0 }
+                            ?: ((prefsStore.doubleTapSeekSeconds - 5) / 5).coerceIn(0, seekStopValues.lastIndex)
+                        FrostedMagneticSlider(
+                            value = seekStopIndex,
+                            onValueChange = { index ->
+                                val snapped = seekStopValues[index.coerceIn(0, seekStopValues.lastIndex)]
                                 if (snapped != prefsStore.doubleTapSeekSeconds) {
                                     prefsStore.updateDoubleTapSeekSeconds(snapped)
                                     AppHaptics.tick()
                                 }
                             },
-                            valueRange = 5f..20f,
-                            steps = 2,
-                            colors = SliderDefaults.colors(
-                                thumbColor = OneUiSelectedFill,
-                                activeTrackColor = OneUiSelectedFill,
-                                inactiveTrackColor = OneUiPillSelected
-                            )
+                            stops = seekStopLabels,
+                            contentDescription = "Double-tap seek interval"
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -9904,6 +10635,10 @@ private fun VideoFileCard(
     inlineThumbnail: Bitmap? = null,
     posterUrl: String? = null,
     downloadFraction: Float? = null,
+    heroArtworkSlot: FrostedHeroArtworkSlot? = null,
+    isHeroHidden: Boolean = false,
+    isInteractive: Boolean = true,
+    onArtworkPositioned: ((LayoutCoordinates) -> Unit)? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -9952,6 +10687,10 @@ private fun VideoFileCard(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(CARD_ASPECT_RATIO)
+            .let { base ->
+                if (onArtworkPositioned != null) base.onGloballyPositioned(onArtworkPositioned)
+                else base
+            }
             .graphicsLayer {
                 scaleX = pressScale
                 scaleY = pressScale
@@ -9968,107 +10707,114 @@ private fun VideoFileCard(
                 shape = CardCornerShape
             )
             .combinedClickable(
+                enabled = isInteractive,
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = onClick,
                 onLongClick = onLongClick
             )
     ) {
-        MediaThumbnailImage(
-            uri = video.uri,
-            contentDescription = video.title,
-            inlineBitmap = inlineThumbnail,
-            posterUrl = posterUrl,
-            modifier = Modifier.fillMaxSize()
-        )
-
-        if (isFavorite) {
-            Icon(
-                imageVector = Icons.Default.Favorite,
-                contentDescription = "Favorite",
-                tint = OneUiAccent,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(top = 8.dp, start = 8.dp)
-                    .size(16.dp)
-            )
-        }
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = 8.dp, end = 8.dp)
-                .background(Color.Black.copy(alpha = 0.55f), DurationPillShape)
-                .padding(horizontal = 6.dp, vertical = 2.dp)
-        ) {
-            Text(
-                text = video.durationFormatted,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-                color = Color.White,
-                maxLines = 1
-            )
-        }
-
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Bottom,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .padding(start = 8.dp, end = 8.dp, bottom = 10.dp)
-        ) {
-            Text(
-                text = video.title,
-                style = CardTitleTextStyle,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center
-            )
-
-            Spacer(modifier = Modifier.height(1.dp))
-
-            Text(
-                text = video.folderName,
-                style = CardCountTextStyle,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center
-            )
-        }
-
-        if (watchProgressFraction > 0.01f) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .height(3.dp)
-                    .background(Color.White.copy(alpha = 0.28f))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth(watchProgressFraction)
-                        .background(OneUiAccent)
+        if (!isHeroHidden) {
+            if (heroArtworkSlot != null) {
+                heroArtworkSlot { 0f }
+            } else {
+                MediaThumbnailImage(
+                    uri = video.uri,
+                    contentDescription = video.title,
+                    inlineBitmap = inlineThumbnail,
+                    posterUrl = posterUrl,
+                    modifier = Modifier.fillMaxSize()
                 )
             }
-        }
 
-        // Cloud cards put the transfer bar on the top edge so it never competes with the watch bar.
-        if (downloadFraction != null && downloadFraction < 0.995f) {
+            if (isFavorite) {
+                Icon(
+                    imageVector = Icons.Default.Favorite,
+                    contentDescription = "Favorite",
+                    tint = OneUiAccent,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(top = 8.dp, start = 8.dp)
+                        .size(16.dp)
+                )
+            }
+
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .fillMaxWidth()
-                    .height(3.dp)
-                    .background(Color.Black.copy(alpha = 0.32f))
+                    .align(Alignment.TopEnd)
+                    .padding(top = 8.dp, end = 8.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), DurationPillShape)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
+                Text(
+                    text = video.durationFormatted,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                    maxLines = 1
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Bottom,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, end = 8.dp, bottom = 10.dp)
+            ) {
+                Text(
+                    text = video.title,
+                    style = CardTitleTextStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+
+                Spacer(modifier = Modifier.height(1.dp))
+
+                Text(
+                    text = video.folderName,
+                    style = CardCountTextStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            if (watchProgressFraction > 0.01f) {
                 Box(
                     modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth(downloadFraction.coerceAtLeast(0.02f))
-                        .background(MaterialTheme.colorScheme.primary)
-                )
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.White.copy(alpha = 0.28f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(watchProgressFraction)
+                            .background(OneUiAccent)
+                    )
+                }
+            }
+
+            // Cloud cards put the transfer bar on the top edge so it never competes with the watch bar.
+            if (downloadFraction != null && downloadFraction < 0.995f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.32f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(downloadFraction.coerceAtLeast(0.02f))
+                            .background(MaterialTheme.colorScheme.primary)
+                    )
+                }
             }
         }
     }
@@ -10199,15 +10945,20 @@ internal fun HeroVideoPlayerScreen(
         audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
     }
 
-    // One engine per player screen, whichever kind Settings last chose. Episode steps reuse the
-    // instance — the handover ownership rules depend on that — so the choice is read at mount and
-    // a change in Settings applies from the next film that opens.
-    val engine = remember {
-        prefsStore.playerEngine.createEngine(
+    // One engine per player screen, whichever kind Settings last chose (with a per-video
+    // session override if ExoPlayer rejects an unsupported video codec or container).
+    var engineOverride by remember(video.id) { mutableStateOf<PlayerEngineKind?>(null) }
+    val activeEngineKind = engineOverride ?: prefsStore.playerEngine
+    val engine = remember(activeEngineKind) {
+        activeEngineKind.createEngine(
             context,
             subtitleLiftPercent = prefsStore.subtitleLiftPercent,
             subtitleSizePercent = prefsStore.subtitleSizePercent
         )
+    }
+    val latestEngine by rememberUpdatedState(engine)
+    DisposableEffect(engine) {
+        onDispose { engine.release() }
     }
 
     // The two subtitle numbers belong to the viewer, not to this engine, which is built again the next
@@ -10449,7 +11200,7 @@ internal fun HeroVideoPlayerScreen(
         ?: titleCard?.posterUrl
     val loadingArt = rememberCachedArt(loadingArtUrl, PosterCache.HERO_WIDTH_PX)
 
-    LaunchedEffect(video.id, video.uri, openAttempt) {
+    LaunchedEffect(video.id, video.uri, openAttempt, engine) {
         zoomScale = 1f
         panOffset = Offset.Zero
         // The part the player is reading now stops being read the moment another one is asked for. A
@@ -10549,7 +11300,9 @@ internal fun HeroVideoPlayerScreen(
         val streamWasWholeOnDisk = video.uri != Uri.EMPTY || keptHandle != null ||
             streamUri.scheme == "http" || streamUri.scheme == "https"
         engine.loadAndPlay(media, startPositionMs = savedResumePos, wholeFileOnDisk = streamWasWholeOnDisk)
-        if (savedResumePos > ResumeRules.MIN_RESUME_POSITION_MS) {
+        if (engineOverride == PlayerEngineKind.LIBVLC) {
+            gestureHudText = "Unsupported format · LibVLC"
+        } else if (savedResumePos > ResumeRules.MIN_RESUME_POSITION_MS) {
             gestureHudText = "Resumed from ${formatDuration(savedResumePos)}"
         }
         // Said once per file: a re-open of the same copy — a stall that aims the window again — must
@@ -10560,6 +11313,14 @@ internal fun HeroVideoPlayerScreen(
                 gestureHudText = reason
             }
         }
+    }
+
+    // Strict per-video fallback to LibVLC when ExoPlayer reports an unsupported video codec
+    // or unsupported container format before rendering a frame.
+    LaunchedEffect(engine.unsupportedFormatForFallback, video.id) {
+        if (!engine.unsupportedFormatForFallback) return@LaunchedEffect
+        if (activeEngineKind != PlayerEngineKind.MEDIA3) return@LaunchedEffect
+        engineOverride = PlayerEngineKind.LIBVLC
     }
 
     // libVLC took this file in hand and refused it, which is a different thing from going quiet: a
@@ -10596,7 +11357,7 @@ internal fun HeroVideoPlayerScreen(
      * when the answer is that there isn't one, and every film would pay that before its first frame so
      * that the few with a forwarded subtitle could have it a moment after they start.
      */
-    LaunchedEffect(video.id) {
+    LaunchedEffect(video.id, engine) {
         val source = cloudSource ?: return@LaunchedEffect
         val repository = cloudRepository ?: return@LaunchedEffect
         val caption = runCatching { repository.captionFileFor(source) }.getOrNull() ?: return@LaunchedEffect
@@ -10615,10 +11376,14 @@ internal fun HeroVideoPlayerScreen(
             engine.onStreamPosition = null
             engine.onCloudSeek = null
             engine.onAwaitReadableBytes = null
+            engine.isSequentialOnlySource = null
+            engine.onReadablePrefixBytes = null
             onDispose {
                 engine.onStreamPosition = null
                 engine.onCloudSeek = null
                 engine.onAwaitReadableBytes = null
+                engine.isSequentialOnlySource = null
+                engine.onReadablePrefixBytes = null
             }
         } else {
             // One collector that always picks up the newest position. A drag reports a tick per frame,
@@ -10659,6 +11424,28 @@ internal fun HeroVideoPlayerScreen(
             engine.onCloudSeek = gate@{ positionMs ->
                 val durationMs = playLength()
                 if (durationMs == 0L) return@gate true
+                if (repository.isSequentialOnly(source)) {
+                    val targetBytes = CloudWindowPlanner.readPositionBytes(positionMs, durationMs, source.sizeBytes)
+                    val roomAhead = minOf(
+                        CloudWindowPlanner.LOW_WATER_BYTES,
+                        (source.sizeBytes - targetBytes).coerceAtLeast(0L)
+                    )
+                    val cached = repository.readablePrefixBytes(source)
+                    if (cached >= targetBytes + roomAhead || (source.sizeBytes > 0L && cached >= source.sizeBytes)) {
+                        return@gate true
+                    }
+                    val cachedMs = if (source.sizeBytes > 0L) {
+                        (durationMs * cached / source.sizeBytes).coerceIn(0L, durationMs)
+                    } else {
+                        0L
+                    }
+                    gestureHudText = "Caching sequentially — seekable up to ${formatDuration(cachedMs)} so far"
+                    // Poll gently instead of issuing CancelDownloadFile/redirect on CDN sequential streams.
+                    delay(1_000L)
+                    val refreshed = repository.readablePrefixBytes(source)
+                    return@gate refreshed >= targetBytes + roomAhead ||
+                        (source.sizeBytes > 0L && refreshed >= source.sizeBytes)
+                }
                 val bytes = repository.awaitByteOffsetForSeek(source, positionMs, durationMs)
                 val arrived = repository.awaitBytesForSeek(source, bytes)
                 // A wait shows itself as the dimmed frame and the spinner over the video. Only a
@@ -10669,10 +11456,14 @@ internal fun HeroVideoPlayerScreen(
             engine.onAwaitReadableBytes = { offsetBytes ->
                 repository.awaitReadableBytes(source, offsetBytes)
             }
+            engine.isSequentialOnlySource = { repository.isSequentialOnly(source) }
+            engine.onReadablePrefixBytes = { repository.readablePrefixBytes(source) }
             onDispose {
                 engine.onStreamPosition = null
                 engine.onCloudSeek = null
                 engine.onAwaitReadableBytes = null
+                engine.isSequentialOnlySource = null
+                engine.onReadablePrefixBytes = null
                 watcher.cancel()
             }
         }
@@ -11039,15 +11830,16 @@ internal fun HeroVideoPlayerScreen(
 
     DisposableEffect(video.id) {
         onDispose {
+            val activeEngine = latestEngine
             // The same rule as the loop above, and the leave is where it bites hardest: closing the
             // player mid-handover would otherwise retire the outgoing part's last position and hand it
             // to the part whose name was on screen. The credits verdict below stays keyed to this part's
             // own name because [headBelongsTo] already refuses to answer for a head it has not painted.
-            engine.headOwnerVideoId?.let { headOwner ->
+            activeEngine.headOwnerVideoId?.let { headOwner ->
                 prefsStore.recordPlaybackProgress(
                     videoId = headOwner,
-                    positionMs = engine.resumablePositionMs,
-                    durationMs = engine.durationMs
+                    positionMs = activeEngine.resumablePositionMs,
+                    durationMs = activeEngine.durationMs
                 )
             }
             // Walked away from during the roll is a finished part. The player's own end report is the
@@ -11061,9 +11853,9 @@ internal fun HeroVideoPlayerScreen(
             val ownName = MediaNameParser.parse(video.title)
             val timings = prefsStore
                 .timingFor(timingRequestFor(titleCard?.providerId, ownName, timingSeasons))
-                ?.let { TimingTrust.believe(it, engine.durationMs) }
-            if (timings != null && engine.headBelongsTo(video.id) &&
-                StoryIsOver.isOver(timings, engine.resumablePositionMs)
+                ?.let { TimingTrust.believe(it, activeEngine.durationMs) }
+            if (timings != null && activeEngine.headBelongsTo(video.id) &&
+                StoryIsOver.isOver(timings, activeEngine.resumablePositionMs)
             ) {
                 prefsStore.rememberWatchedThroughTheCredits(video.id)
             }
@@ -11078,23 +11870,19 @@ internal fun HeroVideoPlayerScreen(
         }
     }
 
-    DisposableEffect(lifecycleOwner, engine) {
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
                 val inPip = activity?.isInPictureInPictureMode == true
                 if (!inPip && !prefsStore.backgroundAudioEnabled) {
-                    engine.pause()
+                    latestEngine.pause()
                 }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            // No minute is filed from here. This effect's keys are the screen and the engine, and both
-            // outlive every episode on the mount, so the closure belongs to the first part this player
-            // ever opened — the leave above is the one that travels with the name and the head.
-            // Measured on the emulator: a two-episode sitting wrote the second one's play head and
-            // length under the first one's id, and the episode that had just earned its tick was read
-            // back as half-watched.
+            // No minute is filed from here. This effect's keys are the screen and lifecycle, so the
+            // closure belongs to the screen itself; engine teardown stays keyed to [engine].
             lifecycleOwner.lifecycle.removeObserver(observer)
             activity?.window?.let { win ->
                 val lp = win.attributes
@@ -11105,7 +11893,6 @@ internal fun HeroVideoPlayerScreen(
             pendingSingleTapJob?.cancel()
             multiTapResetJob?.cancel()
             activity?.requestedOrientation = restoreOrientation
-            engine.release()
         }
     }
 
@@ -11819,21 +12606,23 @@ internal fun HeroVideoPlayerScreen(
                             engine.updateSurfaceSize(intSize.width, intSize.height)
                         }
                 ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            TextureView(ctx).apply {
-                                layoutParams = ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT
-                                )
-                                engine.attachTextureView(this)
-                            }
-                        },
-                        update = { textureView ->
-                            engine.attachTextureView(textureView)
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    key(activeEngineKind) {
+                        AndroidView(
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    engine.attachTextureView(this)
+                                }
+                            },
+                            update = { textureView ->
+                                engine.attachTextureView(textureView)
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
 
                 if (!engine.isFirstFrameRendered || isTransitionRunning) {

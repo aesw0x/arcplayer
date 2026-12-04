@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -40,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -50,6 +52,8 @@ import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -67,6 +71,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
 import com.aeswox.arcplayer.cloud.CloudAuthStage
 import com.aeswox.arcplayer.cloud.CloudRepository
 import com.aeswox.arcplayer.cloud.CloudVideoItem
@@ -76,6 +81,7 @@ import com.aeswox.arcplayer.metadata.MediaCard
 import com.aeswox.arcplayer.metadata.PhoneVideoVerdict
 import com.aeswox.arcplayer.metadata.PhoneVideos
 import com.aeswox.arcplayer.metadata.PlayOrder
+import com.aeswox.arcplayer.metadata.PosterCache
 import com.aeswox.arcplayer.metadata.TitleCandidate
 import com.aeswox.arcplayer.metadata.TitleGroups
 import com.aeswox.arcplayer.metadata.formatRuntime
@@ -86,7 +92,9 @@ import com.aeswox.arcplayer.ui.animations.StaggeredListItem
 import com.aeswox.arcplayer.ui.animations.jellyClick
 import com.aeswox.arcplayer.ui.animations.physicsBounceOverscroll
 import com.aeswox.arcplayer.ui.animations.rememberHeroArrival
+import com.aeswox.arcplayer.ui.components.FrostedHeroArtworkSlot
 import com.aeswox.arcplayer.ui.components.HugeIcons
+import com.aeswox.arcplayer.ui.components.unclippedBoundsInRoot
 import com.aeswox.arcplayer.ui.haptics.AppHaptics
 import com.aeswox.arcplayer.ui.theme.Accent as JellyAccent
 import com.aeswox.arcplayer.ui.theme.Background as JellyBackground
@@ -396,6 +404,44 @@ internal fun rememberCollectionShelf(
     return CollectionShelfHandle(shelf, refreshing, refresh)
 }
 
+internal data class HeroLaunchOrigin(
+    val slotKey: String? = null,
+    val sourceBounds: Rect = Rect.Zero,
+    val sourceCornerRadiusPx: Float = 0f,
+    val inPlaceHero: Boolean = false,
+)
+
+internal class HeroArtworkSlotRegistry {
+    private class Entry(initialUrl: String?) {
+        var artUrl by mutableStateOf(initialUrl)
+        val slot: FrostedHeroArtworkSlot = movableContentOf<() -> Float> { openFactor ->
+            CollectionHeroArtwork(artUrl, openFactor)
+        }
+    }
+
+    private class LocalEntry(initialVideo: VideoItem) {
+        var video by mutableStateOf(initialVideo)
+        val slot: FrostedHeroArtworkSlot = movableContentOf<() -> Float> { _ ->
+            CollectionLocalArtwork(video)
+        }
+    }
+
+    private val entries = mutableMapOf<String, Entry>()
+    private val localEntries = mutableMapOf<String, LocalEntry>()
+
+    fun slotFor(slotKey: String, artUrl: String?): FrostedHeroArtworkSlot {
+        val entry = entries.getOrPut(slotKey) { Entry(artUrl) }
+        if (entry.artUrl != artUrl) entry.artUrl = artUrl
+        return entry.slot
+    }
+
+    fun slotForLocal(slotKey: String, video: VideoItem): FrostedHeroArtworkSlot {
+        val entry = localEntries.getOrPut(slotKey) { LocalEntry(video) }
+        if (entry.video != video) entry.video = video
+        return entry.slot
+    }
+}
+
 @Composable
 internal fun CollectionScreens(
     tab: BottomNavTab,
@@ -404,12 +450,13 @@ internal fun CollectionScreens(
     snapshot: MediaLibrarySnapshot,
     topInset: Dp,
     bottomInset: Dp,
-    onOpenTitle: (ShelfTitle) -> Unit,
-    onShelfPlay: (Playable, List<Playable>, List<List<Long>>, MediaCard?) -> Unit,
-    onLocalPlay: (VideoItem, List<VideoItem>) -> Unit,
+    heroSlots: HeroArtworkSlotRegistry = remember { HeroArtworkSlotRegistry() },
+    hiddenHeroSlotKeys: Set<String> = emptySet(),
+    isHeroInteractive: Boolean = true,
+    onOpenTitle: (ShelfTitle, HeroLaunchOrigin) -> Unit,
+    onShelfPlay: (Playable, List<Playable>, List<List<Long>>, MediaCard?, HeroLaunchOrigin?) -> Unit,
+    onLocalPlay: (VideoItem, List<VideoItem>, HeroLaunchOrigin?) -> Unit,
     onOpenDevice: () -> Unit,
-    onOpenAllVideos: () -> Unit,
-    onOpenPlaylists: () -> Unit,
     onManageCollection: () -> Unit,
     activeDownloads: Int,
     onOpenDownloads: () -> Unit,
@@ -433,7 +480,7 @@ internal fun CollectionScreens(
     val savedIds = shelf.savedIds
     val pullRefreshEnabled = authorized && connectionKnown && !gone && !loading
     val favourites = prefsStore.favoriteIds
-    val playResume: (CollectionResume) -> Unit = { entry ->
+    val playResume: (CollectionResume, HeroLaunchOrigin) -> Unit = { entry, origin ->
         val title = entry.title
         if (title != null) {
             val byCopy = PlayOrder.positionByCopy(title.copySlots, prefsStore.resumePositions.toMap())
@@ -448,14 +495,15 @@ internal fun CollectionScreens(
                 )
             title.parts.firstOrNull { it.stableId == choice?.partId }?.let { file ->
                 prefsStore.rememberResumePosition(file.stableId, choice!!.resumeMs)
-                onShelfPlay(file, title.parts, title.copySlots, title.card)
+                onShelfPlay(file, title.parts, title.copySlots, title.card, origin)
             }
-        } else entry.local?.let { onLocalPlay(it, snapshot.videos) }
+        } else entry.local?.let { onLocalPlay(it, snapshot.videos, origin) }
     }
     var browse by rememberSaveable(tab) { mutableStateOf<CollectionFilter?>(null) }
     var filter by rememberSaveable { mutableStateOf(CollectionFilter.ALL) }
     var query by rememberSaveable { mutableStateOf("") }
     val homeScroll = rememberLazyListState()
+    val homeCoroutineScope = rememberCoroutineScope()
     val libraryPull = remember { Animatable(0f) }
     BackHandler(enabled = browse != null) { browse = null }
     val selectedFilter = browse ?: filter
@@ -488,15 +536,16 @@ internal fun CollectionScreens(
         else -> "Your next favourite is already yours. Add movies or episodes to your Telegram collection to see them here."
     }
     val manageLabel = if (authorized) "Manage collection" else "Connect Telegram"
-    val shortcuts = listOf("On Device" to onOpenDevice, "All videos" to onOpenAllVideos,
-        "Playlists" to onOpenPlaylists, manageLabel to onManageCollection)
+    val shortcuts = listOf("On Device" to onOpenDevice, manageLabel to onManageCollection)
 
     Box(Modifier.fillMaxSize().background(JellyBackground)) {
         when {
             browse != null || tab == BottomNavTab.LIBRARY -> {
                 ShelfRefreshOnPull(libraryPull, pullRefreshEnabled && !isRefreshing, onRefresh)
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(128.dp), modifier = Modifier.physicsBounceOverscroll(displacement = libraryPull).fillMaxSize(),
+                    columns = GridCells.Adaptive(128.dp),
+                    modifier = Modifier.physicsBounceOverscroll(displacement = libraryPull).fillMaxSize(),
+                    userScrollEnabled = isHeroInteractive,
                     contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = topInset + 24.dp, bottom = bottomInset + 120.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(24.dp)
                 ) {
@@ -562,7 +611,17 @@ internal fun CollectionScreens(
                     }
                     itemsIndexed(filtered, key = { _, title -> title.group.key }) { index, title ->
                         StaggeredListItem(index, "shelf:${title.group.key}") {
-                            CollectionPoster(title, Modifier.fillMaxWidth(), prefsStore, savedIds, onOpenTitle)
+                            CollectionPoster(
+                                title = title,
+                                modifier = Modifier.fillMaxWidth(),
+                                prefsStore = prefsStore,
+                                savedIds = savedIds,
+                                slotKey = "grid:${title.group.key}",
+                                heroSlots = heroSlots,
+                                isHidden = "grid:${title.group.key}" in hiddenHeroSlotKeys,
+                                isInteractive = isHeroInteractive,
+                                onOpen = onOpenTitle,
+                            )
                         }
                     }
                 }
@@ -570,6 +629,7 @@ internal fun CollectionScreens(
             tab == BottomNavTab.SEARCH -> {
                 LazyColumn(
                     modifier = Modifier.physicsBounceOverscroll().fillMaxSize(),
+                    userScrollEnabled = isHeroInteractive,
                     contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = topInset + 24.dp, bottom = bottomInset + 120.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
@@ -593,10 +653,31 @@ internal fun CollectionScreens(
                         item { CollectionHeading("Your collection · ${cloudMatches.size}", small = true) }
                         if (cloudMatches.isEmpty()) item { Text("No matching collection titles.", color = JellyOnSurfaceVariant) }
                         itemsIndexed(cloudMatches, key = { _, title -> "cloud:${title.group.key}" }) { index, title ->
+                            val searchSlotKey = "search:${title.group.key}"
+                            val searchArtUrl = rememberShelfArtUrl(title, prefsStore)
+                            val searchSlot = heroSlots.slotFor(searchSlotKey, searchArtUrl)
+                            val searchCornerPx = with(LocalDensity.current) { 16.dp.toPx() }
+                            var searchArtCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
                             StaggeredListItem(index, "cloud:${title.group.key}") {
-                                CollectionSearchRow(title.name,
-                                    "${if (title.isSeries) "Series" else "Movie"} · ${title.whereItLives()}",
-                                    onClick = { onOpenTitle(title) }, art = { CollectionShelfArt(title, prefsStore) })
+                                CollectionSearchRow(
+                                    name = title.name,
+                                    source = "${if (title.isSeries) "Series" else "Movie"} · ${title.whereItLives()}",
+                                    isInteractive = isHeroInteractive,
+                                    onArtPositioned = { searchArtCoords = it },
+                                    onClick = {
+                                        val bounds = searchArtCoords?.takeIf { it.isAttached }?.unclippedBoundsInRoot()
+                                        onOpenTitle(
+                                            title,
+                                            if (bounds != null) HeroLaunchOrigin(searchSlotKey, bounds, searchCornerPx)
+                                            else HeroLaunchOrigin(),
+                                        )
+                                    },
+                                    art = {
+                                        if (searchSlotKey !in hiddenHeroSlotKeys) {
+                                            searchSlot { 0f }
+                                        }
+                                    },
+                                )
                             }
                         }
                         item { Spacer(Modifier.height(16.dp)); CollectionHeading("On this phone · ${localMatches.size}", small = true) }
@@ -604,7 +685,7 @@ internal fun CollectionScreens(
                         itemsIndexed(localMatches, key = { _, video -> "local:${video.id}" }) { index, video ->
                             StaggeredListItem(index, "local:${video.id}") {
                                 CollectionSearchRow(video.title, video.folderName,
-                                    onClick = { onLocalPlay(video, localMatches) }, art = { CollectionLocalArtwork(video) })
+                                    onClick = { onLocalPlay(video, localMatches, null) }, art = { CollectionLocalArtwork(video) })
                             }
                         }
                     }
@@ -629,7 +710,9 @@ internal fun CollectionScreens(
                         PinnedHeroArtwork(featured, prefsStore, heroPager, homeScroll, heroHeight, heroPull, heroArrival)
                     }
                     LazyColumn(
-                        state = homeScroll, modifier = Modifier.physicsBounceOverscroll(displacement = heroPull).fillMaxSize(),
+                        state = homeScroll,
+                        modifier = Modifier.physicsBounceOverscroll(displacement = heroPull).fillMaxSize(),
+                        userScrollEnabled = isHeroInteractive,
                         contentPadding = PaddingValues(bottom = bottomInset + 120.dp),
                         verticalArrangement = Arrangement.spacedBy(32.dp)
                     ) {
@@ -640,7 +723,24 @@ internal fun CollectionScreens(
                             // over a collection already on its way. The page's own black is the same black
                             // the clapperboard stood on, so holding it costs nothing to look at.
                             if (featured.isEmpty() && !connectionKnown) Spacer(Modifier.height(topInset + 32.dp))
-                            else CollectionHero(featured, prefsStore, topInset, onOpenTitle, heroPager, heroHeight, heroArrival)
+                            else CollectionHero(
+                                titles = featured,
+                                prefs = prefsStore,
+                                topInset = topInset,
+                                onOpen = { selected ->
+                                    if (homeScroll.firstVisibleItemIndex == 0 &&
+                                        homeScroll.firstVisibleItemScrollOffset > 0
+                                    ) {
+                                        homeCoroutineScope.launch {
+                                            homeScroll.animateScrollToItem(0, 0)
+                                        }
+                                    }
+                                    onOpenTitle(selected, HeroLaunchOrigin(inPlaceHero = true))
+                                },
+                                pager = heroPager,
+                                heroHeight = heroHeight,
+                                arrival = heroArrival,
+                            )
                         }
                         if (readFailed && titles.isNotEmpty()) item {
                             Text("Couldn't refresh. Showing your saved collection.", color = JellyOnSurfaceVariant, modifier = Modifier.padding(horizontal = 24.dp))
@@ -653,10 +753,23 @@ internal fun CollectionScreens(
                                 LazyRow(
                                     contentPadding = PaddingValues(horizontal = 24.dp),
                                     horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    userScrollEnabled = isHeroInteractive,
                                     modifier = Modifier.physicsBounceOverscroll(isHorizontal = true)
                                 ) {
                                     itemsIndexed(continuing, key = { _, entry -> entry.key }) { index, entry ->
-                                        StaggeredListItem(index, "continue:${entry.key}", railsLeadMs) { CollectionContinueCard(entry, prefsStore, savedIds) { playResume(entry) } }
+                                        val slotKey = "continue:${entry.key}"
+                                        StaggeredListItem(index, slotKey, railsLeadMs) {
+                                            CollectionContinueCard(
+                                                entry = entry,
+                                                prefsStore = prefsStore,
+                                                savedIds = savedIds,
+                                                slotKey = slotKey,
+                                                heroSlots = heroSlots,
+                                                isHidden = slotKey in hiddenHeroSlotKeys,
+                                                isInteractive = isHeroInteractive,
+                                                onPlay = { origin -> playResume(entry, origin) },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -665,13 +778,13 @@ internal fun CollectionScreens(
                             Box(Modifier.padding(horizontal = 24.dp)) { CollectionEmpty(emptyMessage, onManageCollection, onOpenDevice, manageLabel) }
                         }
                         if (titles.isNotEmpty()) item(key = "recent") {
-                            CollectionRail("Recently Added", titles.take(16), prefsStore, savedIds, { browse = CollectionFilter.ALL }, onOpenTitle, railsLeadMs)
+                            CollectionRail("Recently Added", titles.take(16), prefsStore, savedIds, { browse = CollectionFilter.ALL }, heroSlots, hiddenHeroSlotKeys, isHeroInteractive, onOpenTitle, railsLeadMs)
                         }
                         if (movies.isNotEmpty()) item(key = "movies") {
-                            CollectionRail("Your Movies", movies.take(16), prefsStore, savedIds, { browse = CollectionFilter.MOVIES }, onOpenTitle, railsLeadMs)
+                            CollectionRail("Your Movies", movies.take(16), prefsStore, savedIds, { browse = CollectionFilter.MOVIES }, heroSlots, hiddenHeroSlotKeys, isHeroInteractive, onOpenTitle, railsLeadMs)
                         }
                         if (series.isNotEmpty()) item(key = "series") {
-                            CollectionRail("Your Series", series.take(16), prefsStore, savedIds, { browse = CollectionFilter.SERIES }, onOpenTitle, railsLeadMs)
+                            CollectionRail("Your Series", series.take(16), prefsStore, savedIds, { browse = CollectionFilter.SERIES }, heroSlots, hiddenHeroSlotKeys, isHeroInteractive, onOpenTitle, railsLeadMs)
                         }
                     }
                 }
@@ -939,9 +1052,18 @@ private fun HeroArtPage(title: ShelfTitle, prefs: ArcPreferencesStore, slide: Fl
 }
 
 @Composable
-private fun CollectionRail(label: String, titles: List<ShelfTitle>, prefsStore: ArcPreferencesStore,
-                           savedIds: Set<Long>,
-                           onAll: () -> Unit, onOpen: (ShelfTitle) -> Unit, leadMs: Long = 0L) {
+private fun CollectionRail(
+    label: String,
+    titles: List<ShelfTitle>,
+    prefsStore: ArcPreferencesStore,
+    savedIds: Set<Long>,
+    onAll: () -> Unit,
+    heroSlots: HeroArtworkSlotRegistry,
+    hiddenHeroSlotKeys: Set<String>,
+    isHeroInteractive: Boolean,
+    onOpen: (ShelfTitle, HeroLaunchOrigin) -> Unit,
+    leadMs: Long = 0L,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         StaggeredListItem(0, "rail-heading:$label", leadMs) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -953,11 +1075,23 @@ private fun CollectionRail(label: String, titles: List<ShelfTitle>, prefsStore: 
         LazyRow(
             contentPadding = PaddingValues(horizontal = 24.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
+            userScrollEnabled = isHeroInteractive,
             modifier = Modifier.physicsBounceOverscroll(isHorizontal = true)
         ) {
             itemsIndexed(titles, key = { _, title -> title.group.key }) { index, title ->
-                StaggeredListItem(index, "rail:$label:${title.group.key}", leadMs) {
-                    CollectionPoster(title, Modifier.width(132.dp), prefsStore, savedIds, onOpen)
+                val slotKey = "rail:$label:${title.group.key}"
+                StaggeredListItem(index, slotKey, leadMs) {
+                    CollectionPoster(
+                        title = title,
+                        modifier = Modifier.width(132.dp),
+                        prefsStore = prefsStore,
+                        savedIds = savedIds,
+                        slotKey = slotKey,
+                        heroSlots = heroSlots,
+                        isHidden = slotKey in hiddenHeroSlotKeys,
+                        isInteractive = isHeroInteractive,
+                        onOpen = onOpen,
+                    )
                 }
             }
         }
@@ -966,21 +1100,48 @@ private fun CollectionRail(label: String, titles: List<ShelfTitle>, prefsStore: 
 
 /** One shelf card: the poster the title wears, its name, and what it is. */
 @Composable
-private fun CollectionPoster(title: ShelfTitle, modifier: Modifier, prefsStore: ArcPreferencesStore,
-                             savedIds: Set<Long>, onOpen: (ShelfTitle) -> Unit) {
+private fun CollectionPoster(
+    title: ShelfTitle,
+    modifier: Modifier,
+    prefsStore: ArcPreferencesStore,
+    savedIds: Set<Long>,
+    slotKey: String,
+    heroSlots: HeroArtworkSlotRegistry,
+    isHidden: Boolean,
+    isInteractive: Boolean,
+    onOpen: (ShelfTitle, HeroLaunchOrigin) -> Unit,
+) {
     val artUrl = rememberShelfArtUrl(title, prefsStore)
-    Column(modifier.jellyClick(role = Role.Button, onClickLabel = "View ${title.name}") { onOpen(title) },
+    val artworkSlot = heroSlots.slotFor(slotKey, artUrl)
+    var artworkCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val cornerRadiusPx = with(LocalDensity.current) { 22.dp.toPx() }
+    val clickModifier = if (isInteractive) {
+        Modifier.jellyClick(role = Role.Button, onClickLabel = "View ${title.name}") {
+            val bounds = artworkCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot()
+            onOpen(
+                title,
+                if (bounds != null) HeroLaunchOrigin(slotKey, bounds, cornerRadiusPx)
+                else HeroLaunchOrigin(),
+            )
+        }
+    } else {
+        Modifier
+    }
+    Column(modifier.then(clickModifier),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f)
-            .graphicsLayer { clip = true; shape = RoundedCornerShape(22.dp) }) {
-            CollectionArtwork(artUrl)
+            .clip(RoundedCornerShape(22.dp))
+            .onGloballyPositioned { artworkCoordinates = it }) {
+            if (!isHidden) {
+                artworkSlot { 0f }
+            }
             // The mark of a film that will play with no signal at all, put on the picture rather than
             // under it so a wall of posters still reads as pictures. It is the ledger's own answer — not
             // Telegram's, which would cost one request per card to learn what a file on this device
             // already says — and it waits for one kept copy in every part of the work, because a series
             // with episode three saved is not a series you can watch offline, and a card that said
             // otherwise would be the lie that gets someone onto a plane.
-            if (title.copySlots.isNotEmpty() && title.copySlots.all { slot -> slot.any { it in savedIds } }) {
+            if (!isHidden && title.copySlots.isNotEmpty() && title.copySlots.all { slot -> slot.any { it in savedIds } }) {
                 Box(Modifier.align(Alignment.BottomStart).padding(8.dp).background(Color.Black.copy(alpha = 0.45f), CircleShape).padding(4.dp)) {
                     Icon(
                         imageVector = HugeIcons.Download,
@@ -1004,8 +1165,16 @@ private fun CollectionPoster(title: ShelfTitle, modifier: Modifier, prefsStore: 
 }
 
 @Composable
-private fun CollectionContinueCard(entry: CollectionResume, prefsStore: ArcPreferencesStore,
-                                   savedIds: Set<Long>, onPlay: () -> Unit) {
+private fun CollectionContinueCard(
+    entry: CollectionResume,
+    prefsStore: ArcPreferencesStore,
+    savedIds: Set<Long>,
+    slotKey: String,
+    heroSlots: HeroArtworkSlotRegistry,
+    isHidden: Boolean,
+    isInteractive: Boolean,
+    onPlay: (HeroLaunchOrigin) -> Unit,
+) {
     val progress = entry.progress
     val part = entry.title?.group?.parts?.firstOrNull { it.id == progress.partId }
     val episode = part?.episode?.let { number -> part.season?.let { "S$it · E$number" } ?: "Episode $number" }
@@ -1026,20 +1195,49 @@ private fun CollectionContinueCard(entry: CollectionResume, prefsStore: ArcPrefe
         episode,
         remaining
     ).joinToString(" · ")
-    Column(Modifier.width(248.dp).jellyClick(role = Role.Button, onClickLabel = "Resume ${entry.name}", onClick = onPlay),
+    val work = entry.title ?: entry.keptOf
+    val workArtUrl = work?.let { rememberShelfArtUrl(it, prefsStore) }
+    val localVideo = entry.local
+    val artworkSlot = when {
+        work != null -> heroSlots.slotFor(slotKey, workArtUrl)
+        localVideo != null -> heroSlots.slotForLocal(slotKey, localVideo)
+        else -> null
+    }
+    var artworkCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val cornerRadiusPx = with(LocalDensity.current) { 22.dp.toPx() }
+    val clickModifier = if (isInteractive) {
+        Modifier.jellyClick(role = Role.Button, onClickLabel = "Resume ${entry.name}") {
+            val bounds = artworkCoordinates?.takeIf { it.isAttached }?.unclippedBoundsInRoot()
+            onPlay(
+                if (bounds != null) HeroLaunchOrigin(slotKey, bounds, cornerRadiusPx)
+                else HeroLaunchOrigin(sourceCornerRadiusPx = cornerRadiusPx)
+            )
+        }
+    } else {
+        Modifier
+    }
+    Column(Modifier.width(248.dp).then(clickModifier),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.fillMaxWidth().height(140.dp).clip(RoundedCornerShape(22.dp))) {
-            val work = entry.title ?: entry.keptOf
-            if (work != null) CollectionShelfArt(work, prefsStore) else entry.local?.let { CollectionLocalArtwork(it) }
-            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f)))))
-            Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.align(Alignment.Center)
-                .size(44.dp).background(Color.Black.copy(alpha = 0.35f), CircleShape).padding(8.dp))
-            if (progress.lengthMs > 0L) {
-                val fraction = (progress.resumeMs.toFloat() / progress.lengthMs).coerceIn(0f, 1f)
-                Box(Modifier.align(Alignment.BottomCenter).padding(12.dp).fillMaxWidth().height(3.dp)
-                    .background(Color.White.copy(alpha = 0.3f), CircleShape)
-                    .semantics { progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f) }) {
-                    Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(Color.White, CircleShape))
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(140.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(JellySurfaceHigh)
+                .onGloballyPositioned { artworkCoordinates = it }
+        ) {
+            if (!isHidden && artworkSlot != null) {
+                artworkSlot { 0f }
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f)))))
+                Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.align(Alignment.Center)
+                    .size(44.dp).background(Color.Black.copy(alpha = 0.35f), CircleShape).padding(8.dp))
+                if (progress.lengthMs > 0L) {
+                    val fraction = (progress.resumeMs.toFloat() / progress.lengthMs).coerceIn(0f, 1f)
+                    Box(Modifier.align(Alignment.BottomCenter).padding(12.dp).fillMaxWidth().height(3.dp)
+                        .background(Color.White.copy(alpha = 0.3f), CircleShape)
+                        .semantics { progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f) }) {
+                        Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(Color.White, CircleShape))
+                    }
                 }
             }
         }
@@ -1056,6 +1254,23 @@ private fun CollectionContinueCard(entry: CollectionResume, prefsStore: ArcPrefe
 @Composable
 private fun CollectionShelfArt(title: ShelfTitle, prefsStore: ArcPreferencesStore) {
     CollectionArtwork(rememberShelfArtUrl(title, prefsStore))
+}
+
+@Composable
+private fun CollectionHeroArtwork(url: String?, openFactor: () -> Float) {
+    val expanded by remember { derivedStateOf { openFactor() > 0.05f } }
+    val thumbBitmap = rememberCachedArt(url, 520)
+    val heroBitmap = rememberCachedArt(if (expanded) url else null, PosterCache.HERO_WIDTH_PX)
+    val bitmap = heroBitmap ?: thumbBitmap
+    Box(Modifier.fillMaxSize()) {
+        CollectionImage(bitmap?.asImageBitmap(), awaiting = url != null)
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = openFactor().coerceIn(0f, 1f) }
+                .background(HeroScrim),
+        )
+    }
 }
 
 @Composable
@@ -1085,11 +1300,26 @@ private fun CollectionImage(bitmap: ImageBitmap?, awaiting: Boolean = false) {
 }
 
 @Composable
-private fun CollectionSearchRow(name: String, source: String, onClick: () -> Unit, art: @Composable () -> Unit) {
+private fun CollectionSearchRow(
+    name: String,
+    source: String,
+    isInteractive: Boolean = true,
+    onArtPositioned: (LayoutCoordinates) -> Unit = {},
+    onClick: () -> Unit,
+    art: @Composable () -> Unit,
+) {
+    val clickModifier = if (isInteractive) {
+        Modifier.jellyClick(role = Role.Button, onClick = onClick)
+    } else {
+        Modifier
+    }
     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(JellySurfaceContainer)
-        .jellyClick(role = Role.Button, onClick = onClick).padding(10.dp),
+        .then(clickModifier).padding(10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        Box(Modifier.width(64.dp).height(88.dp).clip(RoundedCornerShape(16.dp))) { art() }
+        Box(
+            Modifier.width(64.dp).height(88.dp).clip(RoundedCornerShape(16.dp))
+                .onGloballyPositioned(onArtPositioned),
+        ) { art() }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(name, color = JellyOnSurface, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(source, color = JellyOnSurfaceVariant, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)

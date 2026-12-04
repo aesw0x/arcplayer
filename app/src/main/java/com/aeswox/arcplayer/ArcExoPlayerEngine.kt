@@ -35,6 +35,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.CuesWithTiming
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
@@ -43,12 +47,46 @@ import androidx.media3.ui.SubtitleView
 import com.aeswox.arcplayer.playback.FrameRateMatch
 import com.aeswox.arcplayer.playback.TrackChoice
 import com.aeswox.arcplayer.playback.TrackLabels
+import com.aeswox.arcplayer.stream.SequentialMkvExtractor
 import com.aeswox.arcplayer.stream.SparseAwareDataSource
 import java.nio.ByteBuffer
 import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+
+/**
+ * Strict eligibility policy for automatically falling back from ExoPlayer (Media3) to LibVLC.
+ *
+ * LibVLC is only ever used for a film when ExoPlayer reports that the video codec or container
+ * format itself cannot be played — never for IO errors, sparse-file stalls, or network waits.
+ */
+internal object ExoFallbackPolicy {
+    fun hasOnlyUnsupportedVideoTracks(videoTrackSupports: List<Int>): Boolean {
+        if (videoTrackSupports.isEmpty()) return false
+        if (videoTrackSupports.any { it == C.FORMAT_HANDLED }) return false
+        return videoTrackSupports.any {
+            it == C.FORMAT_UNSUPPORTED_SUBTYPE ||
+                it == C.FORMAT_UNSUPPORTED_TYPE ||
+                it == C.FORMAT_EXCEEDS_CAPABILITIES
+        }
+    }
+
+    fun isStrictUnsupportedError(
+        errorCode: Int,
+        hasPaintedFirstFrame: Boolean,
+        isWholeFileOnDisk: Boolean
+    ): Boolean {
+        if (hasPaintedFirstFrame) return false
+        return when (errorCode) {
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED -> true
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> isWholeFileOnDisk
+            else -> false
+        }
+    }
+}
 
 /**
  * The Media3 (ExoPlayer) engine.
@@ -139,6 +177,7 @@ class ArcExoPlayerEngine(
 
     private val gainProcessor = GainProcessor()
 
+    @OptIn(UnstableApi::class)
     private val renderersFactory = object : DefaultRenderersFactory(appContext) {
         override fun buildAudioSink(
             context: Context,
@@ -147,6 +186,8 @@ class ArcExoPlayerEngine(
         ): AudioSink = DefaultAudioSink.Builder(context)
             .setAudioProcessors(arrayOf<AudioProcessor>(gainProcessor))
             .build()
+    }.apply {
+        setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
     }
 
     private val defaultDataSourceFactory = DefaultDataSource.Factory(appContext)
@@ -161,9 +202,47 @@ class ArcExoPlayerEngine(
         )
     }
 
+    @Volatile
+    private var currentMediaPath: String? = null
+
+    @OptIn(UnstableApi::class)
+    private val extractorsFactory = object : ExtractorsFactory {
+        private fun wrapSequentialMkv(extractors: Array<Extractor>): Array<Extractor> {
+            if (isWholeFileOnDisk || isSequentialOnlySource?.invoke() != true) return extractors
+            return Array(extractors.size) { idx ->
+                val ext = extractors[idx]
+                if (ext is MatroskaExtractor) {
+                    SequentialMkvExtractor(
+                        delegate = ext,
+                        filePath = { currentMediaPath },
+                        readablePrefixBytes = { onReadablePrefixBytes?.invoke() ?: 0L },
+                    )
+                } else {
+                    ext
+                }
+            }
+        }
+
+        private fun delegate(): DefaultExtractorsFactory =
+            DefaultExtractorsFactory().apply {
+                if (!isWholeFileOnDisk && isSequentialOnlySource?.invoke() == true) {
+                    setMatroskaExtractorFlags(MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES)
+                }
+            }
+
+        override fun createExtractors(): Array<Extractor> =
+            wrapSequentialMkv(delegate().createExtractors())
+
+        override fun createExtractors(
+            uri: Uri,
+            responseHeaders: Map<String, List<String>>
+        ): Array<Extractor> =
+            wrapSequentialMkv(delegate().createExtractors(uri, responseHeaders))
+    }
+
     @OptIn(UnstableApi::class)
     private val player: ExoPlayer = ExoPlayer.Builder(appContext, renderersFactory)
-        .setMediaSourceFactory(DefaultMediaSourceFactory(sparseDataSourceFactory))
+        .setMediaSourceFactory(DefaultMediaSourceFactory(sparseDataSourceFactory, extractorsFactory))
         // Sparse cloud files hand over a stretched file while Telegram fills it in chunks;
         // Media3's 50 s default min-buffer races past the downloaded head into 0x00 sparse bytes.
         .setLoadControl(
@@ -273,6 +352,7 @@ class ArcExoPlayerEngine(
             player.playWhenReady
 
     override fun openMedia(video: VideoItem) {
+        currentMediaPath = video.uri.takeIf { it.scheme == "file" }?.path
         if (externalSubsForVideoId != video.id) {
             // External subtitles belong to the film they were offered for; a stall re-open of the
             // same copy keeps them, a step onto another part loses them with its caption.
@@ -448,6 +528,7 @@ class ArcExoPlayerEngine(
     }
 
     override fun refreshTracks() {
+        val videoTrackSupports = mutableListOf<Int>()
         audioRefs.clear()
         textRefs.clear()
         val audio = mutableListOf<TrackOption>()
@@ -455,6 +536,10 @@ class ArcExoPlayerEngine(
 
         player.currentTracks.groups.forEach { group ->
             when (group.getType()) {
+                C.TRACK_TYPE_VIDEO -> repeat(group.length) { index ->
+                    videoTrackSupports.add(group.getTrackSupport(index))
+                }
+
                 C.TRACK_TYPE_AUDIO -> repeat(group.length) { index ->
                     val id = audio.size
                     audioRefs[id] = group to index
@@ -469,6 +554,20 @@ class ArcExoPlayerEngine(
                     text.add(TrackOption(id, TrackLabels.subtitle(id, format.label, format.language)))
                 }
             }
+        }
+
+        if (!hasPaintedForLoadedVideo &&
+            ExoFallbackPolicy.hasOnlyUnsupportedVideoTracks(videoTrackSupports)
+        ) {
+            android.util.Log.w(
+                "ArcPlayer",
+                "exo unsupported video track -> fallback to LibVLC video=${currentVideo?.id} " +
+                    "supports=$videoTrackSupports"
+            )
+            player.stop()
+            this@ArcExoPlayerEngine.isPlaying = false
+            unsupportedFormatForFallback = true
+            return
         }
 
         val selectedAudio = audioRefs.entries.firstOrNull { (_, ref) ->
@@ -702,6 +801,19 @@ class ArcExoPlayerEngine(
             val isSparseSourceError = !isWholeFileOnDisk &&
                 error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..3999
             when {
+                ExoFallbackPolicy.isStrictUnsupportedError(
+                    errorCode = error.errorCode,
+                    hasPaintedFirstFrame = hasPaintedForLoadedVideo,
+                    isWholeFileOnDisk = isWholeFileOnDisk
+                ) -> {
+                    android.util.Log.w(
+                        "ArcPlayer",
+                        "exo unsupported format error=${error.errorCodeName} -> fallback to LibVLC " +
+                            "video=${currentVideo?.id}"
+                    )
+                    unsupportedFormatForFallback = true
+                }
+
                 // On a sparse Telegram file still arriving on disk, IO and container-parsing errors
                 // before the first frame (e.g. Matroska reading 0x00 bytes past the head) mean the
                 // initial bytes have not landed yet — let the watchdog pump and restart rather than

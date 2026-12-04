@@ -238,6 +238,25 @@ class CloudRepository(
      * per file rather than on every seek.
      */
     private val cueTables = ConcurrentHashMap<Int, MkvSeekIndex.CueTable>()
+    private val sequentialOnlyFiles = ConcurrentHashMap.newKeySet<Int>()
+
+    /**
+     * Whether TDLib forced this cloud file onto sequential-from-0 download (for example a CDN file
+     * with `need_check_ = true` that ignores non-zero `streaming_offset` seeks).
+     */
+    fun isSequentialOnly(video: CloudVideoItem): Boolean =
+        _progress.value[video.fileId]?.isComplete != true &&
+            sequentialOnlyFiles.contains(video.fileId)
+
+    /** Highest contiguous byte offset readable from byte 0 without hitting a sparse hole. */
+    fun readablePrefixBytes(video: CloudVideoItem): Long {
+        if (DemoCatalog.isDemo(video) || _progress.value[video.fileId]?.isComplete == true) {
+            return video.sizeBytes.coerceAtLeast(0L)
+        }
+        val fromSpans = knownSpans[video.fileId]?.readableFrom(0L) ?: 0L
+        val fromDelivered = deliveredRuns[video.fileId]?.takeIf { it.from == 0L }?.to ?: 0L
+        return maxOf(fromSpans, fromDelivered)
+    }
 
     /**
      * The run of each file's bytes that has been watched landing on disk, keyed by TDLib file id.
@@ -1281,6 +1300,9 @@ class CloudRepository(
             }
             found
         }
+        if (table == null && !cueTables.containsKey(video.fileId)) {
+            sequentialOnlyFiles.add(video.fileId)
+        }
         Log.i(
             TAG,
             "index for open file=${video.fileId} found=${table != null} size=${video.sizeBytes} " +
@@ -1707,6 +1729,7 @@ class CloudRepository(
         requireOpeningLanded: Boolean = true,
     ): MkvSeekIndex.CueTable? {
         cueTables[video.fileId]?.let { return it.ifUsable() }
+        if (sequentialOnlyFiles.contains(video.fileId)) return null
         if (video.sizeBytes <= 0L) return null
         if (requireOpeningLanded && !isOpeningLanded(video)) return null
         val path = localPath(video.fileId) ?: return null
@@ -1810,6 +1833,7 @@ class CloudRepository(
         ask()
         val giveUpAt = SystemClock.elapsedRealtime() + CUES_WINDOW_TIMEOUT_MS
         val watch = RedirectWatch(offset)
+        var redirectedAt = 0L
         while (true) {
             val facts = pollFacts(video.fileId)
             if (facts != null) {
@@ -1831,9 +1855,20 @@ class CloudRepository(
                     return true
                 }
                 if (!downloading && watch.shouldRedirect(facts, giveUpAt)) {
+                    if (redirectedAt == 0L) redirectedAt = SystemClock.elapsedRealtime()
                     Log.i(TAG, "redirect file=${video.fileId} wanted=$offset ($label)")
                     cappedCall(TdApi.CancelDownloadFile(video.fileId, false))
                     ask()
+                }
+                if (!downloading && offset > 0L && redirectedAt > 0L &&
+                    SystemClock.elapsedRealtime() - redirectedAt >= 2_500L &&
+                    facts.isDownloadingActive &&
+                    facts.downloadOffset == 0L &&
+                    facts.downloadedPrefixSize >= 256L * 1024L
+                ) {
+                    Log.i(TAG, "sequential-only download detected for file=${video.fileId} (wanted=$offset, tdlib stayed at 0)")
+                    sequentialOnlyFiles.add(video.fileId)
+                    return false
                 }
             }
             if (SystemClock.elapsedRealtime() >= giveUpAt) return false
@@ -2110,6 +2145,7 @@ class CloudRepository(
         deliveredRuns.remove(fileId)
         knownSpans.remove(fileId)
         cueTables.remove(fileId)
+        sequentialOnlyFiles.remove(fileId)
         inUse.remove(fileId)
         _progress.value = _progress.value - fileId
         Log.i(TAG, "forget title=${video.title} file=$fileId deleted=$deleted")

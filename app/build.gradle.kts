@@ -166,6 +166,8 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.10.1")
     implementation("androidx.media3:media3-extractor:1.10.1")
     implementation("androidx.media3:media3-ui:1.10.1")
+    // FFmpeg audio decoder extension for Media3 (AC-3, E-AC-3, DTS, TrueHD, WMA, ALAC, etc.)
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
 
     // Frosted Jelly glass: Haze backdrop blur on API 34+ (LayerBackdrop covers 31-33)
     implementation("dev.chrisbanes.haze:haze:0.7.3")
