@@ -160,6 +160,13 @@ dependencies {
     // Official VideoLAN LibVLC Android engine
     implementation("org.videolan.android:libvlc-all:3.6.0")
 
+    // Media3 (ExoPlayer) — the second playback engine, selectable in Settings beside LibVLC.
+    // Apache-2.0, resolved from Google Maven. Pinned at 1.10.1: 1.11.0 moved media3-ui onto
+    // kotlin-stdlib 2.2, whose metadata the Kotlin 2.0 compiler in this project cannot read.
+    implementation("androidx.media3:media3-exoplayer:1.10.1")
+    implementation("androidx.media3:media3-extractor:1.10.1")
+    implementation("androidx.media3:media3-ui:1.10.1")
+
     // Frosted Jelly glass: Haze backdrop blur on API 34+ (LayerBackdrop covers 31-33)
     implementation("dev.chrisbanes.haze:haze:0.7.3")
 

@@ -54,4 +54,55 @@ class TrackChoiceTest {
         // resets the audio language.
         assertEquals(TrackChoice.OFF, TrackChoice.resolve(TrackChoice.OFF, reportedId = 57, availableIds = listOf(57)))
     }
+
+    // ---- autodetectSubtitle: the film nobody has touched yet ----
+
+    private val englishPhone = listOf("en-US")
+    private val englishAndHindi = listOf<String?>(null, "eng", "hin")
+    private val hindiThenNone = listOf<String?>("hin", null)
+
+    @Test
+    fun aFilmSpeakingTheViewersLanguageOpensWithNoCaptions() {
+        // English audio on an English phone, with an English track sitting right there. This is the
+        // autodetect viewers complain about, and it is the first rule for that reason.
+        assertNull(TrackChoice.autodetectSubtitle(englishAndHindi, audioLanguage = "en", preferredLanguages = englishPhone))
+        assertNull(TrackChoice.autodetectSubtitle(englishAndHindi, audioLanguage = "eng", preferredLanguages = englishPhone))
+    }
+
+    @Test
+    fun aForeignFilmOpensWithTheViewersOwnCaptions() {
+        // Hindi audio, an English phone, an English caption: the ordinary case the rule exists for.
+        assertEquals(1, TrackChoice.autodetectSubtitle(englishAndHindi, audioLanguage = "hin", preferredLanguages = englishPhone))
+    }
+
+    @Test
+    fun aForeignFilmWithNoMatchFallsBackToAnUntaggedCaption() {
+        // The fuzzy half: the audio is known to be foreign, and a caption with no language is the
+        // only one left that could be the viewer's.
+        assertEquals(1, TrackChoice.autodetectSubtitle(hindiThenNone, audioLanguage = "hin", preferredLanguages = englishPhone))
+    }
+
+    @Test
+    fun anUntaggedFilmNeverOpensWithAnUntaggedCaption() {
+        // Audio with no language at all and a caption with none either: as likely the same language
+        // as anything else, so nothing is put over the picture.
+        assertNull(TrackChoice.autodetectSubtitle(listOf<String?>(null), audioLanguage = null, preferredLanguages = englishPhone))
+    }
+
+    @Test
+    fun aForeignFilmWithNoCaptionsInReachStaysBare() {
+        assertNull(TrackChoice.autodetectSubtitle(listOf("fra", "spa"), audioLanguage = "hin", preferredLanguages = englishPhone))
+    }
+
+    @Test
+    fun aSystemThatNamesNoLanguageAutodetectsNothing() {
+        assertNull(TrackChoice.autodetectSubtitle(englishAndHindi, audioLanguage = "hin", preferredLanguages = emptyList()))
+    }
+
+    @Test
+    fun theViewersCaptionsWinOverAnUntaggedOne() {
+        // Both are candidates for a foreign film; the one that says it is in the viewer's language goes first.
+        val noneThenEnglish = listOf<String?>(null, "eng")
+        assertEquals(1, TrackChoice.autodetectSubtitle(noneThenEnglish, audioLanguage = "hin", preferredLanguages = englishPhone))
+    }
 }

@@ -244,7 +244,7 @@ internal fun ArcTvApp(
         AnimatedContent(targetState = playback, contentKey = { it?.video?.id ?: "browse" },
             transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "TV playback") { current ->
             if (current != null) {
-                HeroVlcVideoPlayerScreen(
+                HeroVideoPlayerScreen(
                     playback = current, prefsStore = prefs, sharedTransitionScope = sharedScope,
                     animatedVisibilityScope = this,
                     cloudRepository = repository.takeIf { current.cloudSources.isNotEmpty() },
@@ -747,6 +747,21 @@ private fun TvSettings(shelf: CollectionShelf, prefs: ArcPreferencesStore, snaps
         }
         item {
             Column(Modifier.fillMaxWidth().tvGlass(TvCardShape, .6f).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                TvEmpty("Playback engine", "The decoder behind playback. Applies from the next film that opens; the film on screen keeps the engine it started on.")
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    PlayerEngineKind.entries.forEach { kind ->
+                        val inUse = prefs.playerEngine == kind
+                        TvAction(
+                            if (inUse) "${kind.label} · in use" else kind.label,
+                            { prefs.updatePlayerEngine(kind) },
+                            enabled = !inUse,
+                        )
+                    }
+                }
+            }
+        }
+        item {
+            Column(Modifier.fillMaxWidth().tvGlass(TvCardShape, .6f).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 TvEmpty("Subtitles", "Audio, subtitle tracks and timing are available from the player. Selecting subtitles can use software decoding, which may be slower for demanding video.")
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     TvAction("Smaller", { prefs.updateSubtitleStyle(prefs.subtitleLiftPercent, prefs.subtitleSizePercent - 10) })
@@ -756,8 +771,8 @@ private fun TvSettings(shelf: CollectionShelf, prefs: ArcPreferencesStore, snaps
             }
         }
         item { TvEmpty("Arc Player ${BuildConfig.VERSION_NAME}", if (touch)
-            "Touch, keyboard and controller friendly. Playback and media processing powered by VideoLAN LibVLC; Telegram connectivity powered by TDLib."
-            else "Built for your remote. Use the directional buttons to browse, OK to select, and Back to return. Playback and media processing powered by VideoLAN LibVLC; Telegram connectivity powered by TDLib.") }
+            "Touch, keyboard and controller friendly. Playback powered by VideoLAN LibVLC and Media3 (ExoPlayer), selectable in Settings; Telegram connectivity powered by TDLib."
+            else "Built for your remote. Use the directional buttons to browse, OK to select, and Back to return. Playback powered by VideoLAN LibVLC and Media3 (ExoPlayer), selectable in Settings; Telegram connectivity powered by TDLib.") }
         item { TvEmpty("Data sources", "This product uses the TMDB API but is not endorsed or certified by TMDB. Additional metadata comes from AniList, IMDb and Wikipedia. Artwork belongs to its respective owners.") }
     }
     if (confirmCreate) FrostedDialog(

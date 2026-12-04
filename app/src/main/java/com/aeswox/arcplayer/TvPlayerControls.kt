@@ -31,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -81,7 +82,7 @@ private const val TV_SEEK_STEP_MS = 15_000L
 // The host must leave Back handling to this layer while playback is mounted.
 @Composable
 internal fun TvPlayerControls(
-    engine: ArcVlcPlayerEngine,
+    engine: ArcPlayerEngine,
     videoId: Long,
     title: String,
     subtitle: String?,
@@ -106,6 +107,7 @@ internal fun TvPlayerControls(
     onCancelNext: () -> Unit,
     subtitleLiftStepPercent: Int,
     subtitleSizeStepPercent: Int,
+    onBottomBarVisibleChanged: (Boolean) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     var chromeVisible by remember(videoId) { mutableStateOf(true) }
@@ -227,6 +229,12 @@ internal fun TvPlayerControls(
             if (offersRetry && !chromeVisible) lastAction = TvPlaybackAction.RETRY
             revealControls()
         }
+    }
+    LaunchedEffect(chromeVisible, panel) {
+        onBottomBarVisibleChanged(chromeVisible && panel == TvTrackPanel.NONE)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onBottomBarVisibleChanged(false) }
     }
     LaunchedEffect(nextOffered) {
         if (nextOffered && !chromeVisible) {

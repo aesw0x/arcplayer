@@ -8,6 +8,7 @@ to, vendors, and took ideas from, and how each line was checked.
 | Component | Version | License | How this was checked |
 |---|---|---|---|
 | libVLC for Android (`org.videolan.android:libvlc-all`) | 3.6.0 | POM declares **LGPL-2.1** | Read from the artifact POM in the local Gradle cache |
+| Media3 / ExoPlayer (`androidx.media3:media3-exoplayer` + `media3-extractor`, `media3-ui`) | 1.10.1 | POM declares **Apache-2.0** | Read from the artifacts' POMs on Google Maven. The second playback engine, selectable in Settings beside libVLC. Pinned below 1.11.0, which depends on a Kotlin stdlib newer than this project's compiler |
 | TDLib (`com.github.tdlibx:td`, via JitPack) | 1.8.56 | **Apache-2.0** | Read from the artifact POM in the local Gradle cache |
 | NanoHTTPD (`org.nanohttpd:nanohttpd`) | 2.3.1 | **BSD-3-Clause** | Read from the project POM and from `LICENSE.txt` inside the artifact jar; reproduced below |
 | Haze (`dev.chrisbanes.haze:haze`) | 0.7.3 | Apache-2.0 per upstream repository | **Not** verified from the artifact — the cached AAR carries no licence metadata |
@@ -109,5 +110,7 @@ here against TDLib's own API and this app's tests. No GPL-3.0 source, and no cod
 TMPlayer, is included; that was verified on 2026-10-17 by comparing every non-trivial line of this
 repository against TMPlayer's tree and finding no distinctive overlap.
 
-No code from NextPlayer or any other GPL player is present; this app decodes with libVLC and does
-not use Media3.
+No code from NextPlayer or any other GPL player is present. Playback runs on one of two engines the
+viewer picks in Settings — libVLC (LGPL-2.1, above) or AndroidX Media3 (Apache-2.0, in the
+dependency table) — both linked as binary dependencies, with no GPL source in this repository.
+

@@ -555,24 +555,6 @@ fun ArcPlayerTheme(content: @Composable () -> Unit) {
 // PERSISTENT PREFERENCES, WATCH HISTORY, FAVORITES & PLAYLISTS STORE
 // ============================================================================
 
-/** Subtitle lift is asked for as a share of the picture's height, and 40 % is already most of a line. */
-private const val SUBTITLE_LIFT_MAX_PERCENT = 40
-
-/**
- * Safe baseline margin (~6% of picture height) so subtitles never clip against the bottom
- * of the phone in Cinema fill (2.35:1) mode or collide with the system gesture bar in Fit mode.
- */
-private const val SUBTITLE_BASE_MARGIN_PERCENT = 6
-private const val SUBTITLE_LIFT_MIN_PERCENT = -SUBTITLE_BASE_MARGIN_PERCENT
-
-/** The band the size control is allowed to move inside, measured against the size the player uses today. */
-private const val SUBTITLE_SIZE_MIN_PERCENT = 60
-private const val SUBTITLE_SIZE_MAX_PERCENT = 200
-
-/** One tap on either control. Small enough that a viewer can stop on the look they came for. */
-private const val SUBTITLE_LIFT_STEP_PERCENT = 4
-private const val SUBTITLE_SIZE_STEP_PERCENT = 20
-
 @Immutable
 enum class VideoSortOrder(val label: String) {
     DATE_DESC("Date (Newest)"),
@@ -658,6 +640,15 @@ class ArcPreferencesStore(context: Context) {
     var autoPipEnabled by mutableStateOf(true)
         private set
     var doubleTapSeekSeconds by mutableIntStateOf(10)
+        private set
+
+    /**
+     * Which engine plays the films.
+     *
+     * LibVLC stays the default so an update changes nothing for the viewer until they ask; a switch
+     * takes effect from the next player screen, because a running engine is not swapped mid-film.
+     */
+    var playerEngine by mutableStateOf(PlayerEngineKind.LIBVLC)
         private set
 
     /**
@@ -765,6 +756,8 @@ class ArcPreferencesStore(context: Context) {
             autoPipEnabled = prefs.getBoolean("auto_pip", true)
             val loadedSeekSec = prefs.getInt("double_tap_seek_seconds", 10)
             doubleTapSeekSeconds = if (loadedSeekSec in listOf(5, 10, 15, 20)) loadedSeekSec else 10
+            playerEngine = PlayerEngineKind.entries.find { it.name == prefs.getString("player_engine", null) }
+                ?: PlayerEngineKind.LIBVLC
             subtitleLiftPercent = prefs.getInt("subtitle_lift_pct", 0).coerceIn(SUBTITLE_LIFT_MIN_PERCENT, SUBTITLE_LIFT_MAX_PERCENT)
             subtitleSizePercent = prefs.getInt("subtitle_size_pct", 100).coerceIn(SUBTITLE_SIZE_MIN_PERCENT, SUBTITLE_SIZE_MAX_PERCENT)
 
@@ -1087,6 +1080,11 @@ class ArcPreferencesStore(context: Context) {
     fun updateAutoPip(enabled: Boolean) {
         autoPipEnabled = enabled
         prefs.edit().putBoolean("auto_pip", enabled).apply()
+    }
+
+    fun updatePlayerEngine(kind: PlayerEngineKind) {
+        playerEngine = kind
+        prefs.edit().putString("player_engine", kind.name).apply()
     }
 
     fun updateDoubleTapSeekSeconds(seconds: Int) {
@@ -1944,42 +1942,22 @@ private fun blurPixelsInPlace(bitmap: Bitmap, radius: Int, passes: Int) {
 }
 
 // ============================================================================
-// LIBVLC PLAYER ENGINE (`ArcVlcPlayerEngine`)
+// PLAYER ENGINES — the LibVLC transport
 // ============================================================================
 
-@Immutable
-data class VlcTrackOption(
-    val id: Int,
-    val name: String
-)
-
+/**
+ * The LibVLC engine. Everything the app asks of a player lives in [ArcPlayerEngine]; this class
+ * supplies only what a LibVLC transport demands — the instance arguments that carry the viewer's
+ * subtitle style, the software-decode dance that makes captions blendable, the vout surface
+ * contract, and the track ids the player reports.
+ */
 @Stable
 class ArcVlcPlayerEngine(
     context: Context,
     initialSubtitleLiftPercent: Int = 0,
     initialSubtitleSizePercent: Int = 100
-) : IVLCVout.OnNewVideoLayoutListener {
-    private val appContext = context.applicationContext
-    private val mainHandler = Handler(Looper.getMainLooper())
-
-    /**
-     * The viewer's subtitle placement: a lift off the bottom of the picture and a size against
-     * VLC's own.
-     *
-     * Declared above [libVlc] because its numbers go into the arguments that instance is built with,
-     * and a property read before its own initialiser runs reads zero rather than what the viewer asked.
-     */
-    var subtitleLiftPercent by mutableIntStateOf(
-        initialSubtitleLiftPercent.coerceIn(SUBTITLE_LIFT_MIN_PERCENT, SUBTITLE_LIFT_MAX_PERCENT)
-    )
-        private set
-    var subtitleSizePercent by mutableIntStateOf(
-        initialSubtitleSizePercent.coerceIn(SUBTITLE_SIZE_MIN_PERCENT, SUBTITLE_SIZE_MAX_PERCENT)
-    )
-        private set
-
-    /** Asked to remember the two numbers above, so the next film — and the next launch — starts with them. */
-    var onSubtitleStyleChange: ((liftPercent: Int, sizePercent: Int) -> Unit)? = null
+) : ArcPlayerEngine(context, initialSubtitleLiftPercent, initialSubtitleSizePercent),
+    IVLCVout.OnNewVideoLayoutListener {
 
     /** Height of the surface the picture is drawn into, which is what a lift in percent is measured against. */
     private var subtitleSurfaceHeightPx = 0
@@ -2029,12 +2007,7 @@ class ArcVlcPlayerEngine(
         return args
     }
 
-    /**
-     * Whether a subtitle is on right now, and whether the running instance was built for software
-     * decode. Declared ahead of [libVlc] so the first instance reads a real false rather than an
-     * uninitialised track id. A change between the two is what [ensureDecodeMode] restarts on.
-     */
-    private var subtitlesActive = false
+    /** Whether the running instance was built for software decode. A change is what [ensureDecodeMode] restarts on. */
     private var softwareDecodeInUse = false
 
     private fun ensureDecodeMode() {
@@ -2052,329 +2025,7 @@ class ArcVlcPlayerEngine(
         private set
 
     private var activePfd: ParcelFileDescriptor? = null
-    private var attachedTextureView: TextureView? = null
-    private var pendingResumeSeekMs: Long = 0L
-    private var lastStreamTickMs: Long = Long.MIN_VALUE
 
-    /**
-     * Told where the play head is, so a file that is still arriving can keep its download window
-     * ahead of it. Null for everything on the device already.
-     */
-    var onStreamPosition: ((Long) -> Unit)? = null
-
-    /**
-     * Asked before a seek is handed to the player, for a file that is only partly on disk. Telegram
-     * has to carry that byte range over first: the player reads a hole as the end of the media, and
-     * a seek that lands in one does not come back. Asked again while it answers false, because the
-     * wait is what keeps the fetch alive. Null for local files, which never wait.
-     */
-    var onCloudSeek: (suspend (Long) -> Boolean)? = null
-
-    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var bufferedSeek: Job? = null
-
-    /**
-     * A cloud seek that is still waiting for its bytes, and the position it waited away from. Holds
-     * the ticks the player keeps reporting off the scrubber while the fetch runs.
-     */
-    private var seekHold: SeekHold? = null
-
-    /**
-     * Whether a pending fetch is the reason the player is quiet, rather than the viewer. Only then
-     * does the end of the wait press play again.
-     */
-    private var pausedForSeek = false
-
-    /**
-     * The furthest moment the player has actually shown, as opposed to one a fetch is still chasing.
-     */
-    private var lastPlayedPositionMs = 0L
-
-    /**
-     * Where the last report the app refused left the play head, or [BufferGuard.NEVER] when nothing is
-     * standing refused.
-     *
-     * A refusal has to outlive the one report it was about. The head sits at the far end of a hole and
-     * says the same position again a second later, and a second report measured against the first
-     * travels nothing at all — which is precisely the evidence an honest ending is asking for. Carrying
-     * the refused position forward is what stops a hole from buying itself a dwell, and the app aiming
-     * the head somewhere is what retires it: a seek that then reports where it was sent is the player
-     * answering, not the file running out.
-     */
-    private var rejectedLeapToMs = BufferGuard.NEVER
-
-    /**
-     * How many reports in a row have landed inside the last seconds of the file now loaded.
-     *
-     * The count is the travel an end report cannot show on its own, and a report outside the band
-     * restarts it from nothing: the question is whether this play head crossed those last seconds, and
-     * one that sat there earlier in the film and then rewound has crossed nothing.
-     */
-    private var nearEndTickCount = 0
-
-    /** When the current run of reports inside the band began, or [BufferGuard.NEVER] before there is one. */
-    private var nearEndFirstAtMs = BufferGuard.NEVER
-
-    /** Where the play head stood when that run began, which is what its own length is measured from. */
-    private var nearEndFirstPositionMs = 0L
-
-    var isPlaying by mutableStateOf(false)
-        private set
-
-    var isFirstFrameRendered by mutableStateOf(false)
-        private set
-
-    /**
-     * Whether the input itself refused the file being opened, rather than merely going quiet on it.
-     *
-     * Set only for a file that has never shown a picture, which is what separates the two: a copy of a
-     * film that has already painted and then hits an error is a download that fell over, and the
-     * watchdog's job is to re-open the same bytes. A copy that never painted at all is a file this
-     * player cannot read, and the shelf usually holds another one of the same part.
-     */
-    var openRefused by mutableStateOf(false)
-        private set
-
-    /** Whether the file currently loaded has painted once, kept across a stall re-open of the same file. */
-    private var hasPaintedForLoadedVideo = false
-
-    var currentPositionMs by mutableLongStateOf(0L)
-        private set
-
-    /**
-     * The position worth remembering for next time.
-     *
-     * During a cloud seek the play head is the target a fetch is chasing rather than a moment that
-     * has been watched, and a seek that ran out of budget leaves it there on purpose. Saving that as
-     * the resume point reopens the film somewhere its bytes have not arrived, which is how a resume
-     * ends with dark video over audio from the start, so the furthest frame that genuinely played
-     * stands in for it.
-     */
-    val resumablePositionMs: Long
-        get() = lastPlayedPositionMs
-
-    /**
-     * A cloud seek that is waiting for bytes rather than a player that has gone quiet. The HUD reads
-     * this to show what the download is doing while the scrubber is being held.
-     */
-    var isSeekWaiting by mutableStateOf(false)
-        private set
-
-    /**
-     * When the player last reported where it was, or [BufferGuard.NEVER] before it has said anything.
-     * A cloud stall is measured against this, and only a play head that moves can ask for the next
-     * download window, so a gap here is both the symptom and the reason nobody notices.
-     */
-    var lastTickAtMs by mutableLongStateOf(BufferGuard.NEVER)
-        private set
-
-    /**
-     * When a seek left the player owing a play head, or [BufferGuard.NEVER] when nothing is owed one.
-     *
-     * A seek only reaches the player once its bytes are on disk, so one that then reports nothing is
-     * stuck on the position rather than on the link. The watchdog times that from here because its
-     * usual anchor, the previous play-head report, is missing exactly when a resume seek is the first
-     * thing the player was ever asked.
-     */
-    var playOwedSinceMs by mutableLongStateOf(BufferGuard.NEVER)
-        private set
-
-    /**
-     * Whether the player is on its way to a position it was told to reach rather than one it watched.
-     *
-     * Both halves of this are the same lie about the play head: a re-open reports the moment it is
-     * coming back from until the position it was asked for lands, and aiming the download window from
-     * those reports cancels the fetch that position is waiting on.
-     */
-    val isCatchingUpToItsPosition: Boolean
-        get() = playOwedSinceMs != BufferGuard.NEVER || pendingResumeSeekMs > 0L
-
-    /**
-     * Whether the player is quiet because somebody meant it to be. A viewer pause and a background
-     * stop both land here; neither is a link problem and neither should raise a spinner.
-     */
-    var stoppedOnPurpose by mutableStateOf(false)
-        private set
-
-    /**
-     * Whether that quiet is specifically the pause button.
-     *
-     * [stoppedOnPurpose] cannot answer this and has to stay broad: a background stop, a drag that
-     * walked away from the film and a step onto the next part are all deliberate silences the watchdog
-     * must not re-open. But the download window walking forward while a film sits stopped is only ever
-     * worth its bytes to someone who meant to come back, and every one of those other silences is a
-     * viewer who has gone.
-     */
-    var pausedByViewer by mutableStateOf(false)
-        private set
-
-    /**
-     * Quiet because the bytes are not there rather than because the viewer asked. The HUD shows the
-     * same wait for this as it does for a seek, and the watchdog presses play again once they arrive.
-     */
-    var isBuffering by mutableStateOf(false)
-
-    /**
-     * The player's own claim that it ran out of file, which is not the same as the file having ended.
-     *
-     * A hole in a cloud file reads exactly the same way, so the claim is only believed once the reports
-     * behind it say the play head travelled to the end rather than arriving there in one leap — see
-     * [NextUp.isHonestEnding], and [endWasAHole] for the answer when it does not. Anything that moves
-     * the play head again clears this, which is why a rewind or a stall recovery needs no separate
-     * bookkeeping to make a "next up" offer go away.
-     */
-    var isAtEnd by mutableStateOf(false)
-        private set
-
-    /**
-     * The player said it ran out of file and the play head had not travelled to the end to get there.
-     *
-     * Deliberately not [isAtEnd]: this part is not over, it is missing, and the difference decides
-     * whether the app hands the viewer over to the next episode or keeps asking Telegram for the bytes
-     * of this one. The stall watchdog is usually the one that fixes it — this is the name for the
-     * moment it cannot, and the reason the screen can say so instead of staying black.
-     */
-    var endWasAHole by mutableStateOf(false)
-        private set
-
-    /**
-     * Whether the file being read is whole on this device rather than the part of it that has arrived.
-     *
-     * Only a streamed cloud copy can have a hole in it, so only one has to prove that its ending took
-     * real time. A film the viewer kept, or one that was always on this phone, is what it says it is.
-     */
-    var isWholeFileOnDisk by mutableStateOf(false)
-        private set
-
-    /** What the end report was standing on, as the rule that judges it wants it. */
-    private fun endingFact(): NextUp.Ending = NextUp.Ending(
-        painted = hasPaintedForLoadedVideo,
-        nearEndTickCount = nearEndTickCount,
-        dwellMs = if (nearEndFirstAtMs == BufferGuard.NEVER) 0L
-            else SystemClock.elapsedRealtime() - nearEndFirstAtMs,
-        travelledMs = (currentPositionMs - nearEndFirstPositionMs).coerceAtLeast(0L),
-        isWholeFileOnDisk = isWholeFileOnDisk
-    )
-
-    /**
-     * Put the scrubber back on the frame that is actually on screen.
-     *
-     * A hole reads to the player as the end of the media and the end handler walks the bar to full
-     * length, which on a film that is only waiting for bytes says it finished. The stall watchdog has
-     * already ruled that out by the time it calls this.
-     */
-    fun holdAtLastFrame() {
-        currentPositionMs = lastPlayedPositionMs
-    }
-
-    var durationMs by mutableLongStateOf(1L)
-        private set
-
-    var videoAspectRatio by mutableFloatStateOf(16f / 9f)
-        private set
-
-    var videoVerticalCompensation by mutableFloatStateOf(1f)
-        private set
-
-    /**
-     * Whether [videoAspectRatio] is the film's own or the placeholder the layout is drawn against
-     * before libVLC has reported a video track.
-     *
-     * The placeholder is 16:9, so anything that decides orientation from the number alone would send a
-     * vertical clip to landscape and back again a few hundred milliseconds later.
-     */
-    var videoLayoutKnown by mutableStateOf(false)
-        private set
-
-    var softwareBoostPercent by mutableIntStateOf(100)
-        private set
-
-    var subtitleDelayMs by mutableLongStateOf(0L)
-        private set
-
-    var audioTracks by mutableStateOf<List<VlcTrackOption>>(emptyList())
-        private set
-
-    var selectedAudioTrackId by mutableIntStateOf(-1)
-        private set
-
-    var subtitleTracks by mutableStateOf<List<VlcTrackOption>>(emptyList())
-        private set
-
-    var selectedSubtitleTrackId by mutableIntStateOf(-1)
-        private set
-
-    /**
-     * The track the viewer picked, held apart from what the player currently reports.
-     *
-     * A stall re-open builds a brand new Media, which tears the elementary streams down and lets VLC
-     * run its own language default again — that is how an English track chosen by hand comes back
-     * Hindi after a buffering restart. These carry the choice through it, and [refreshTracks] puts it
-     * back on. Nullable rather than a -1 sentinel because -1 is a real subtitle choice: disable.
-     */
-    private var preferredAudioTrackId: Int? = null
-    private var preferredSubtitleTrackId: Int? = null
-
-    /**
-     * Which file the [preferredAudioTrackId] above belongs to. [loadAndPlay] serves the first open and
-     * the stall re-open alike, so this is the only thing that tells "same film, bytes came back" apart
-     * from "next episode" — and the engine instance outlives both.
-     */
-    private var loadedVideoId: Long? = null
-
-    /**
-     * The item [loadAndPlay] was last handed, uri and all.
-     *
-     * Held because a subtitle style change has to reopen the same file to take effect, and by then the
-     * screen is showing the film, not deciding which copy of it to open.
-     */
-    private var currentVideo: VideoItem? = null
-
-    /**
-     * Whether the play head this engine reports belongs to [id].
-     *
-     * [loadAndPlay] is what makes the two agree, and the screen runs ahead of it: a cloud part is named
-     * by a tap and only fetched afterwards. So until this answers true the position on this engine is
-     * the last one reached in the file that was on screen before — which is how an episode's own credits
-     * can be read as already passed by the second the viewer arrives on it.
-     */
-    fun isHolding(id: Long): Boolean = loadedVideoId == id
-
-    /**
-     * Whether the seconds this engine reports were actually spent inside [id].
-     *
-     * Stronger than [isHolding], and the gap between them is a handover: the next part is named, this
-     * engine is aimed at the position the last one stopped on, and only then are its bytes asked for — so
-     * a part that has never painted a frame can be holding the head while reporting the credits the part
-     * before it reached. A verdict must not read that as its own, since a wrong one retires an episode
-     * nobody watched. A resume point is trusted anyway, because the next open reads it as an aim rather
-     * than a fact — but that is the weaker excuse, not a harmless one: measured on the emulator, a whole
-     * handover's minutes filed under the incoming part made its next open seek past its first two minutes.
-     */
-    fun headBelongsTo(id: Long): Boolean = isHolding(id) && hasPaintedForLoadedVideo
-
-    /**
-     * The part this engine's play head belongs to, or null before it has been handed a file.
-     *
-     * [isHolding] asks whether an id owns the head; this names the owner. The end report needs the second
-     * shape, because a handover moves the name ahead of the bytes: the screen is already calling the next
-     * episode its own while the player is still running out on the one it was watching, and a finish filed
-     * against the name rather than the owner retires an episode nobody reached the end of.
-     */
-    val headOwnerVideoId: Long?
-        get() = loadedVideoId
-
-    /**
-     * The caption forwarded into the channel for whatever is playing, once Telegram has delivered it.
-     *
-     * Held here rather than passed once at the screen, because a stall re-opens the media on the
-     * engine's own initiative and a subtitle that survives up to the buffer hole and then disappears
-     * is exactly the sort of thing a viewer would notice.
-     */
-    private var captionUri: Uri? = null
-
-    /** Whether the caption has been put on the media now playing; a new media needs it again. */
-    private var captionIsOn = false
 
     init {
         bindPlayerEvents()
@@ -2391,24 +2042,9 @@ class ArcVlcPlayerEngine(
             when (event.type) {
                 MediaPlayer.Event.Playing -> {
                     isPlaying = true
-                    if (pendingResumeSeekMs > 0L) {
-                        val target = pendingResumeSeekMs
-                        pendingResumeSeekMs = 0L
-                        // Stamped here rather than only in applySeek, because the head this player is
-                        // showing is the one it came back from, not the one it was told to reach. In
-                        // the moment between this event and the seek a fast resume issues, the tick
-                        // collector and the opening pump both read that stale head as the real one and
-                        // yank the window behind it. Measured: `advance read=0 -> Fetch(offset=0)`
-                        // lands in exactly this gap and cancels the fetch the resume is waiting on.
-                        playOwedSinceMs = SystemClock.elapsedRealtime()
-                        // Through seekTo, not straight into the player: for a cloud file the bytes
-                        // at the resume point are usually the part that has not arrived yet.
-                        seekTo(target)
-                    }
-                    // A slave rides on the media, so this is the first moment one can be added to the
-                    // media this re-open made — and the refreshTracks below has to see it to list it.
-                    if (!captionIsOn) captionUri?.let { attachCaption(it) }
-                    refreshTracks()
+                    // The shared hook: fires the resume seek through the cloud gate, re-attaches an
+                    // offered caption to the media this open made, and refreshes the track lists.
+                    handleNowPlaying()
                 }
 
                 MediaPlayer.Event.Paused,
@@ -2417,26 +2053,13 @@ class ArcVlcPlayerEngine(
                 }
 
                 MediaPlayer.Event.EndReached -> {
-                    isPlaying = false
-                    // Believed only when the play head actually got there. A streamed cloud file is
-                    // stretched on disk to the length the shelf promised, so its missing middle is read
-                    // as the last frame of the media and the head arrives at the end in the same breath
-                    // it left the last real picture — and on the strength of that report alone this app
-                    // once walked a viewer through four episodes in under half a minute, the bar slammed
-                    // to the end of each. The stall watchdog is what a hole needs instead, and a head
-                    // parked at the length is exactly the reading that hides it from that watchdog.
-                    if (NextUp.isHonestEnding(endingFact())) {
-                        currentPositionMs = durationMs
-                        isAtEnd = true
-                    } else {
-                        endWasAHole = true
-                    }
+                    // Judged in the shared half, where the honest-ending evidence lives.
+                    handleEnded()
                 }
 
                 MediaPlayer.Event.Vout -> {
                     if (event.voutCount > 0) {
-                        isFirstFrameRendered = true
-                        hasPaintedForLoadedVideo = true
+                        markFirstFrame()
                         refreshTracks()
                         publishVideoLayout()
                         mainHandler.post { applyContentFrameRate() }
@@ -2466,57 +2089,11 @@ class ArcVlcPlayerEngine(
     }
 
     /**
-     * Hand the player a file and start it moving.
-     *
-     * [wholeFileOnDisk] defaults to whatever this player already believes, because two of the three
-     * ways in are re-opens of the same file — a stall recovery and a subtitle-style restart — and a
-     * re-open of a streamed copy has not made it any more whole than the open was.
+     * The transport half of [ArcPlayerEngine.loadAndPlay]: stop whatever is running, hand the file to
+     * LibVLC and press play. Everything above — the state resets, the resume point, the caption and
+     * track bookkeeping — happened in the shared half before this was called.
      */
-    fun loadAndPlay(video: VideoItem, startPositionMs: Long = 0L, wholeFileOnDisk: Boolean = isWholeFileOnDisk) {
-        currentVideo = video
-        isFirstFrameRendered = false
-        bufferedSeek?.cancel()
-        seekHold = null
-        isSeekWaiting = false
-        pausedForSeek = false
-        stoppedOnPurpose = false
-        pausedByViewer = false
-        isBuffering = false
-        videoLayoutKnown = false
-        videoVerticalCompensation = 1f
-        lastTickAtMs = BufferGuard.NEVER
-        playOwedSinceMs = BufferGuard.NEVER
-        currentPositionMs = startPositionMs.coerceAtLeast(0L)
-        lastPlayedPositionMs = currentPositionMs
-        isWholeFileOnDisk = wholeFileOnDisk
-        // Both of these are a claim about the file that is only being replaced, and the band counters
-        // are the evidence behind the second one: a re-open has not travelled anywhere yet.
-        isAtEnd = false
-        endWasAHole = false
-        nearEndTickCount = 0
-        nearEndFirstAtMs = BufferGuard.NEVER
-        nearEndFirstPositionMs = 0L
-        // A re-open aims the head itself, so the position the last open refused is no longer evidence
-        // against this one: whether this open travels or leaps is decided from here.
-        rejectedLeapToMs = BufferGuard.NEVER
-        durationMs = video.durationMs.coerceAtLeast(1L)
-        pendingResumeSeekMs = startPositionMs.coerceAtLeast(0L)
-        if (video.id != loadedVideoId) {
-            loadedVideoId = video.id
-            preferredAudioTrackId = null
-            preferredSubtitleTrackId = null
-            subtitlesActive = false
-            subtitleDelayMs = 0L
-            captionUri = null
-            // A different file is a different chance to paint, so the refusal recorded against the last
-            // one — and the fact that this one has not been seen yet — start from nothing.
-            hasPaintedForLoadedVideo = false
-            openRefused = false
-        }
-        // Whatever caption was on the last media went away with it, and this one has not been given one.
-        captionIsOn = false
-        lastStreamTickMs = Long.MIN_VALUE
-
+    override fun openMedia(video: VideoItem) {
         runCatching {
             mediaPlayer.stop()
         }
@@ -2545,12 +2122,12 @@ class ArcVlcPlayerEngine(
         mediaPlayer.play()
     }
 
-    fun attachTextureView(textureView: TextureView) {
-        if (attachedTextureView === textureView && mediaPlayer.vlcVout.areViewsAttached()) {
+    override fun attachTextureView(textureView: TextureView) {
+        if (videoSurface === textureView && mediaPlayer.vlcVout.areViewsAttached()) {
             return
         }
         detachTextureView()
-        attachedTextureView = textureView
+        videoSurface = textureView
         val vout = mediaPlayer.vlcVout
         vout.setVideoView(textureView)
         if (textureView.width > 0 && textureView.height > 0) {
@@ -2560,20 +2137,20 @@ class ArcVlcPlayerEngine(
         vout.attachViews(this)
     }
 
-    fun updateSurfaceSize(width: Int, height: Int) {
+    override fun updateSurfaceSize(width: Int, height: Int) {
         if (width > 0 && height > 0 && mediaPlayer.vlcVout.areViewsAttached()) {
             mediaPlayer.vlcVout.setWindowSize(width, height)
             subtitleSurfaceHeightPx = height
         }
     }
 
-    fun detachTextureView() {
+    override fun detachTextureView() {
         runCatching {
             if (mediaPlayer.vlcVout.areViewsAttached()) {
                 mediaPlayer.vlcVout.detachViews()
             }
         }
-        attachedTextureView = null
+        videoSurface = null
     }
 
     override fun onNewVideoLayout(
@@ -2624,241 +2201,44 @@ class ArcVlcPlayerEngine(
         }
     }
 
-    fun togglePlayPause() {
-        if (mediaPlayer.isPlaying) {
-            pausedForSeek = false
-            stoppedOnPurpose = true
-            pausedByViewer = true
-            mediaPlayer.pause()
-        } else {
-            if (currentPositionMs >= durationMs - 200L && durationMs > 0L) {
-                mediaPlayer.setTime(0L, true)
-                currentPositionMs = 0L
-                // Starting over is the one backward jump that is not a stale report, and a hold still
-                // armed from the seek to the end would drop every tick the replay produces.
-                seekHold = null
-            }
-            pausedForSeek = false
-            stoppedOnPurpose = false
-            pausedByViewer = false
-            mediaPlayer.play()
-        }
+
+    override fun applyBoost(percent: Int) {
+        // VLC's own volume unit runs to 200, where everything past 100 is software amplification —
+        // the same number the viewer's boost gesture asks for, handed across unchanged.
+        mediaPlayer.volume = percent
     }
 
-    fun seekTo(targetMs: Long) {
-        // A play head sent somewhere new is no longer at the end, and saying so here is what lets a
-        // rewind during the next-up countdown take the card back off. The same gesture answers a hole
-        // report as well: the viewer moving the head is the app being told to go look for bytes again.
-        isAtEnd = false
-        endWasAHole = false
-        // The head is about to be somewhere the app sent it, which is the one position a refused leap
-        // must not be held against: this seek's landing report is exactly the arrival being aimed for.
-        rejectedLeapToMs = BufferGuard.NEVER
-        // A file sent as a document has no length until the container opens, and clamping a resume
-        // seek against the placeholder would drop it at the very start.
-        val clamped = if (durationMs > 1L) targetMs.coerceIn(0L, durationMs) else targetMs.coerceAtLeast(0L)
-        // Where the play head stood before this seek, kept so the hold can tell a stale tick from an
-        // arrival. Read before the target is written, or it names the target itself.
-        val fromMs = currentPositionMs
-        currentPositionMs = clamped
-        val gate = onCloudSeek
-        if (gate == null) {
-            seekHold = null
-            isSeekWaiting = false
-            applySeek(clamped)
-            return
-        }
-        // The player keeps running while Telegram carries the bytes over, and every tick it reports
-        // meanwhile belongs to the position the seek left. On the scrubber those ticks read as the
-        // seek being ignored, so the hold drops them until one cannot be the old play head any more.
-        seekHold = SeekHold(fromMs, clamped, SystemClock.elapsedRealtime())
-        isSeekWaiting = true
-        // Frozen for the length of the fetch, on the frame it was showing. Left running, the player
-        // reads forward from the position the seek abandoned while the one download window is
-        // pointed at the new one, and a hole in the file is what it reads. This is also the ANR:
-        // a TextureView composites through the app's own surface, and a producer stalled on a
-        // starvation queue eventually blocks the render thread with it.
-        if (mediaPlayer.isPlaying) {
-            mediaPlayer.pause()
-            pausedForSeek = true
-        }
-        // Only the newest gesture matters. A drag reports a seek per frame, and each one left
-        // waiting for its own fetch would have to finish before the finger's last position is
-        // reached.
-        bufferedSeek?.cancel()
-        lastStreamTickMs = Long.MIN_VALUE
-        bufferedSeek = engineScope.launch {
-            // A budget that runs out is not a refusal. The fetch is aimed and Telegram is still
-            // filling it, and the wait is the only thing that keeps asking, so ending it here left
-            // the player paused over a black frame with the hold dropped and no spinner: paused
-            // means no ticks, and the ticks are what normally drag the window along. Ask again
-            // until the bytes say they have arrived. Only a newer gesture or leaving the player
-            // ends this wait now.
-            while (true) {
-                val arrived = gate(clamped)
-                // TDLib's replies are not cancellable, so a superseded gesture can still finish its
-                // wait. It must not then move the play head: the newer gesture owns it now.
-                if (!isActive) return@launch
-                if (arrived) break
-            }
-            isSeekWaiting = false
-            // Handing the target to the player does not end the hold on its own: a fast seek lands on
-            // the keyframe before it, and the ticks have to say where the player really is.
-            applySeek(clamped)
-        }
+    override fun rawIsPlaying(): Boolean = mediaPlayer.isPlaying
+
+    override fun rawPlay() {
+        mediaPlayer.play()
     }
 
-    /**
-     * One play-head report from the player. A held tick is the fetch still running away from where the
-     * seek started; moving nothing for it is what keeps the scrubber on the target it was sent to.
-     */
-    private fun onTimeChanged(timeMs: Long) {
-        // Read before anything below pays it off: the report that lands a seek is the one the debt is
-        // there to excuse.
-        val landingFromASeek = isCatchingUpToItsPosition
-        seekHold?.let { hold ->
-            val now = SystemClock.elapsedRealtime()
-            // The tick that lands a seek does not retire the hold: libVLC still has reports from the
-            // position the seek left, and the first of them to arrive after the landing is what pulls
-            // the scrubber back and turns the one download window around.
-            if (hold.isExpired(now)) seekHold = null
-            else if (hold.isStale(timeMs, now)) return
-        }
-        // A play head that moves somewhere new is the answer the seek was owed, so the debt is paid
-        // here and nowhere else. Left stamped, it would read as "still catching up" for the rest of
-        // the film, and that keeps the download window parked wherever the resume point landed —
-        // the player then runs out of file with a watchdog that refuses to move it.
-        if (playOwedSinceMs != BufferGuard.NEVER && timeMs != currentPositionMs) {
-            playOwedSinceMs = BufferGuard.NEVER
-        }
-        // The end is only a fact until the play head moves again: a rewind, a replay from the start,
-        // or a stall recovery that finds bytes after a hole all report ticks well short of the
-        // length, and each one is the ending not having been an ending.
-        if (isAtEnd && timeMs < durationMs - NextUp.HONEST_END_TOLERANCE_MS) isAtEnd = false
-        // The same relief for a hole that was read as an end: the head moving somewhere new is the
-        // player being alive again, which is the one thing that claim was missing.
-        if (endWasAHole && timeMs != currentPositionMs) endWasAHole = false
-        // A report only earns the resume point when the head travelled to it at about the speed of the
-        // film. Empty space inside a stretched cloud file is read many times faster than that, and a
-        // tick from the far side of it would otherwise be filed as the moment the viewer got to — the
-        // part marked finished, the bar told to sit at its end, and the watchdog handed a head at the
-        // length, which is the one reading that lets a starving file say nothing at all. Measured
-        // against the report before this one rather than the resume point, so a seek the viewer made
-        // themselves — which writes its target first — is never mistaken for the file running out.
-        val sinceTickMs = if (lastTickAtMs == BufferGuard.NEVER) 0L
-            else SystemClock.elapsedRealtime() - lastTickAtMs
-        val watchedThisReport = isWholeFileOnDisk ||
-            !BufferGuard.hasOutrunTheFilm(
-                timeMs,
-                currentPositionMs,
-                sinceTickMs,
-                landingFromASeek,
-                rejectedLeapToMs
-            )
-        // A refusal is only cleared by the head being seen somewhere that is not the position it refused,
-        // so a hole parked at the length stays refused however long it keeps reporting it.
-        rejectedLeapToMs = if (watchedThisReport) BufferGuard.NEVER else timeMs
-        if (watchedThisReport) {
-            lastPlayedPositionMs = timeMs
-            // And the same report is the only kind that counts as crossing the last seconds: a leap
-            // into the end band says where the file ran out, not that the play head travelled there.
-            if (NextUp.isInsideEndBand(timeMs, durationMs)) {
-                if (nearEndTickCount == 0) {
-                    nearEndFirstAtMs = SystemClock.elapsedRealtime()
-                    nearEndFirstPositionMs = timeMs
-                }
-                nearEndTickCount++
-            } else {
-                nearEndTickCount = 0
-                nearEndFirstAtMs = BufferGuard.NEVER
-            }
-        }
-        currentPositionMs = timeMs
-        lastTickAtMs = SystemClock.elapsedRealtime()
-        notifyStreamPosition(timeMs)
+    override fun rawPause() {
+        mediaPlayer.pause()
     }
 
-    private fun applySeek(targetMs: Long) {
-        if (mediaPlayer.isSeekable) {
-            mediaPlayer.setTime(targetMs, true)
-        }
-        // Only a seek that resumes the film is owed a play head. One the viewer made while the player
-        // was stopped is a frame they meant to sit on, and re-opening it would start it playing.
-        val owed = pausedForSeek
-        if (owed) {
-            pausedForSeek = false
-            mediaPlayer.play()
-        }
-        // Reported before the stamp below, so this is the head the window is aimed from while the seek
-        // is being served rather than a stale one left behind. Either way the wait already pointed the
-        // window here; this is what keeps it pointing forward once the seek is over.
-        notifyStreamPosition(targetMs, force = true)
-        if (owed) playOwedSinceMs = SystemClock.elapsedRealtime()
+    override fun rawStop() {
+        runCatching { mediaPlayer.stop() }
     }
 
-    /**
-     * A seek is reported straight away; ordinary playback only gets to ask once a second, because
-     * every report costs a round trip to Telegram and the window has far more slack than that.
-     */
-    private fun notifyStreamPosition(positionMs: Long, force: Boolean = false) {
-        val listener = onStreamPosition ?: return
-        // While a seek is waiting for its bytes the window belongs to that seek. The play head is
-        // still crawling through the old position meanwhile, and a tick from there would drag the
-        // download back and the wait would never end.
-        if (!force && bufferedSeek?.isActive == true) return
-        if (!force && lastStreamTickMs != Long.MIN_VALUE && abs(positionMs - lastStreamTickMs) < STREAM_TICK_MS) {
-            return
-        }
-        lastStreamTickMs = positionMs
-        listener(positionMs)
+    override fun rawSeekTo(targetMs: Long) {
+        mediaPlayer.setTime(targetMs, true)
     }
 
-    fun seekByDelta(deltaMs: Long) {
-        seekTo(currentPositionMs + deltaMs)
-    }
+    override fun rawIsSeekable(): Boolean = mediaPlayer.isSeekable
 
-    fun setSoftwareBoost(percent: Int) {
-        val clamped = percent.coerceIn(100, 200)
-        softwareBoostPercent = clamped
-        mediaPlayer.volume = clamped
-    }
-
-    fun selectAudioTrack(trackId: Int) {
+    override fun selectAudioTrackInPlayer(trackId: Int) {
         mediaPlayer.audioTrack = trackId
         selectedAudioTrackId = mediaPlayer.audioTrack
-        preferredAudioTrackId = selectedAudioTrackId
     }
 
-    fun selectSubtitleTrack(trackId: Int) {
+    override fun selectSubtitleTrackInPlayer(trackId: Int) {
         mediaPlayer.spuTrack = trackId
         selectedSubtitleTrackId = mediaPlayer.spuTrack
-        preferredSubtitleTrackId = selectedSubtitleTrackId
-        subtitlesActive = selectedSubtitleTrackId != -1 || captionIsOn
-        ensureDecodeMode()
     }
 
-    fun addExternalSubtitle(subtitleUri: Uri) {
-        // Ride the caption lane so the file survives the decode-mode restart that turning subtitles
-        // on triggers: a slave added straight to the old media would be dropped with it.
-        captionUri = subtitleUri
-        captionIsOn = false
-        attachCaption(subtitleUri)
-        mainHandler.postDelayed({ refreshTracks() }, 250L)
-    }
-
-    /**
-     * Offer the caption the channel holds for the film on screen.
-     *
-     * Through the same slave route the subtitle picker already uses rather than a `:sub-file` media
-     * option: an option has to be set before the media starts, which would make every opening wait on
-     * a Telegram round trip for the sake of the few films that have a caption waiting.
-     */
-    fun showCaption(subtitleUri: Uri) {
-        captionUri = subtitleUri
-        if (isPlaying && !captionIsOn) attachCaption(subtitleUri)
-    }
-
-    private fun attachCaption(subtitleUri: Uri) {
+    override fun attachPendingCaption(subtitleUri: Uri) {
         runCatching { mediaPlayer.addSlave(IMedia.Slave.Type.Subtitle, subtitleUri, true) }
             .onSuccess {
                 captionIsOn = true
@@ -2868,42 +2248,14 @@ class ArcVlcPlayerEngine(
             .onFailure { android.util.Log.w("ArcPlayer", "caption $subtitleUri refused", it) }
     }
 
-    fun adjustSubtitleDelay(deltaMs: Long) {
-        val nextMs = if (deltaMs == 0L) 0L else subtitleDelayMs + deltaMs
-        subtitleDelayMs = nextMs
-        mediaPlayer.setSpuDelay(nextMs * 1000L)
+    override fun applySubtitleDelayMs(delayMs: Long) {
+        mediaPlayer.setSpuDelay(delayMs * 1000L)
     }
 
-    /** Push the subtitles further up from the bottom of the picture. */
-    fun adjustSubtitleLift(deltaPercent: Int) {
-        setSubtitleStyle(subtitleLiftPercent + deltaPercent, subtitleSizePercent)
-    }
-
-    /** Draw the subtitles bigger or smaller. */
-    fun adjustSubtitleSize(deltaPercent: Int) {
-        setSubtitleStyle(subtitleLiftPercent, subtitleSizePercent + deltaPercent)
-    }
-
-    fun resetSubtitleLift() {
-        setSubtitleStyle(0, subtitleSizePercent)
-    }
-
-    fun resetSubtitleSize() {
-        setSubtitleStyle(subtitleLiftPercent, 100)
-    }
-
-    private fun setSubtitleStyle(liftPercent: Int, sizePercent: Int) {
-        val nextLift = liftPercent.coerceIn(SUBTITLE_LIFT_MIN_PERCENT, SUBTITLE_LIFT_MAX_PERCENT)
-        val nextSize = sizePercent.coerceIn(SUBTITLE_SIZE_MIN_PERCENT, SUBTITLE_SIZE_MAX_PERCENT)
-        if (nextLift == subtitleLiftPercent && nextSize == subtitleSizePercent) return
-        subtitleLiftPercent = nextLift
-        subtitleSizePercent = nextSize
-        onSubtitleStyleChange?.invoke(nextLift, nextSize)
-        restartVlcInstance()
-    }
 
     /**
-     * Build a new libVLC around the same film, at the same second, so the two numbers above reach it.
+     * A subtitle style change is answered by building a new libVLC around the same film, at the same
+     * second, so the two numbers reach it.
      *
      * VLC speaks them once, when an instance makes the subpicture thread that draws captions, so a
      * change needs a new instance — a new [Media] is not enough. Everything a re-open already carries
@@ -2914,10 +2266,18 @@ class ArcVlcPlayerEngine(
      * Nothing may outlive the instance it was made from, so the player is released before it, the
      * surface goes with the player and comes back attached to its replacement.
      */
+    override fun onSubtitleStyleApplied() {
+        restartVlcInstance()
+    }
+
+    override fun onDecodeModeMightChange() {
+        ensureDecodeMode()
+    }
+
     private fun restartVlcInstance() {
         val video = currentVideo ?: return
         val positionMs = currentPositionMs
-        val textureView = attachedTextureView
+        val textureView = videoSurface
 
         detachTextureView()
         runCatching { mediaPlayer.stop() }
@@ -2932,9 +2292,9 @@ class ArcVlcPlayerEngine(
         loadAndPlay(video, startPositionMs = positionMs)
     }
 
-    fun refreshTracks() {
+    override fun refreshTracks() {
         val rawAudio = mediaPlayer.audioTracks
-        audioTracks = rawAudio?.map { VlcTrackOption(it.id, it.name ?: "Track ${it.id}") } ?: emptyList()
+        audioTracks = rawAudio?.map { TrackOption(it.id, it.name ?: "Track ${it.id}") } ?: emptyList()
         // What the player reports is only the answer when nobody has asked a question: after a stall
         // re-open it reports the track VLC's own language default picked over the viewer's choice.
         TrackChoice.resolve(preferredAudioTrackId, mediaPlayer.audioTrack, audioTracks.map { it.id })
@@ -2942,7 +2302,7 @@ class ArcVlcPlayerEngine(
         selectedAudioTrackId = mediaPlayer.audioTrack
 
         val rawSubs = mediaPlayer.spuTracks
-        subtitleTracks = rawSubs?.map { VlcTrackOption(it.id, it.name ?: "Subtitle ${it.id}") } ?: emptyList()
+        subtitleTracks = rawSubs?.map { TrackOption(it.id, it.name ?: "Subtitle ${it.id}") } ?: emptyList()
         TrackChoice.resolve(preferredSubtitleTrackId, mediaPlayer.spuTrack, subtitleTracks.map { it.id })
             ?.let { mediaPlayer.spuTrack = it }
         selectedSubtitleTrackId = mediaPlayer.spuTrack
@@ -2953,72 +2313,10 @@ class ArcVlcPlayerEngine(
         }
     }
 
-    /**
-     * Ask the panel for the clip's own refresh rate, so 24 fps content does not arrive as 2:3
-     * pulldown judder on a 60 Hz one. Most clips decide to do nothing here: a panel with one mode
-     * cannot answer, and a rate that is already a clean multiple needs no change.
-     *
-     * A TextureView can only carry the hint from API 35 up. Its Surface is private to the view and
-     * a second consumer would take the buffer queue away from VLC, so on 31 to 34 the display
-     * keeps its own rate.
-     */
-    private fun applyContentFrameRate() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return
-        val view = attachedTextureView ?: return
-        val track = runCatching { mediaPlayer.currentVideoTrack }.getOrNull()
-        val fps = FrameRateMatch.contentFps(track?.frameRateNum ?: 0, track?.frameRateDen ?: 0)
-        val modes = runCatching { view.display?.supportedRefreshRates?.toList() }.getOrNull().orEmpty()
-        val current = runCatching { view.display?.mode?.refreshRate ?: 0f }.getOrNull() ?: 0f
-        val target = FrameRateMatch.targetRefreshHz(fps, current, modes) ?: return
-        android.util.Log.i("ArcFrameRate", "$fps fps content against $current Hz, modes $modes -> $target Hz")
-        runCatching { view.setRequestedFrameRate(target) }
-    }
-
-    /**
-     * Put down the film this engine is reading, before the next one has anything to show.
-     *
-     * Until now the only thing that stopped a part was [loadAndPlay], which cannot run until Telegram has
-     * named the next file's path — so a step onto a cold copy left the viewer still watching the one they
-     * just walked away from, under the incoming episode's name, with no buffering screen over it because
-     * the player still believed it had painted. Stopping here is also what makes the delayed release of
-     * that film's bytes safe: [forgetCopy] lands while nothing has the file open rather than mid-read.
-     *
-     * [stoppedOnPurpose] is the flag that says this quiet was asked for, which is what keeps the stall
-     * watchdog from re-opening the outgoing film as a stalled one and the Next-up countdown from treating
-     * its end report as an ending the viewer is still in. [isPlaying] goes with it because a transport row
-     * the viewer reveals during the wait reads "press to pause" over a player that has nothing running,
-     * and the progress stamper only writes while it believes itself to be playing. [currentPositionMs]
-     * goes with it because the scrubber is the one control that would otherwise still be standing on the
-     * walked-away part's play head under the incoming episode's label; the position that film really
-     * reached lives in [resumablePositionMs], which this does not touch.
-     */
-    fun standDown() {
-        stoppedOnPurpose = true
-        pausedByViewer = false
-        pausedForSeek = false
-        isPlaying = false
-        isBuffering = false
-        isSeekWaiting = false
-        bufferedSeek?.cancel()
-        seekHold = null
-        pendingResumeSeekMs = 0L
-        isFirstFrameRendered = false
-        currentPositionMs = 0L
-        runCatching {
-            mediaPlayer.stop()
-        }
-    }
-
-    fun pause() {
-        if (mediaPlayer.isPlaying) {
-            // A fetch landing after this must not press play again behind the viewer's back.
-            pausedForSeek = false
-            stoppedOnPurpose = true
-            // This is the app's pause rather than the viewer's — leaving, backgrounding, a step — so it
-            // buys no lookahead. Nobody has said they are coming back to these bytes.
-            pausedByViewer = false
-            mediaPlayer.pause()
-        }
+    /** The clip's own frame rate, read off the video track VLC has settled on. */
+    override fun currentContentFps(): Float? {
+        val track = runCatching { mediaPlayer.currentVideoTrack }.getOrNull() ?: return null
+        return FrameRateMatch.contentFps(track.frameRateNum, track.frameRateDen)
     }
 
     private fun closeActivePfd() {
@@ -3028,11 +2326,7 @@ class ArcVlcPlayerEngine(
         activePfd = null
     }
 
-    fun release() {
-        bufferedSeek?.cancel()
-        engineScope.cancel()
-        mainHandler.removeCallbacksAndMessages(null)
-        detachTextureView()
+    override fun releasePlayer() {
         runCatching {
             mediaPlayer.setEventListener(null)
             mediaPlayer.stop()
@@ -3044,9 +2338,6 @@ class ArcVlcPlayerEngine(
         }
     }
 
-    private companion object {
-        const val STREAM_TICK_MS = 1000L
-    }
 }
 
 // ============================================================================
@@ -4292,7 +3583,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
                 }
             } else {
                 activePlayback?.let { currentPlayback ->
-                    HeroVlcVideoPlayerScreen(
+                    HeroVideoPlayerScreen(
                         playback = currentPlayback,
                         prefsStore = prefsStore,
                         sharedTransitionScope = sharedTransitionScope,
@@ -9813,6 +9104,48 @@ private fun SettingsContent(
                         )
                     }
 
+                    // Two engines behind the same player. The choice is read when a film opens, so a
+                    // switch mid-sitting is picked up by the next part rather than by the one playing.
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Playback Engine", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    prefsStore.playerEngine.summary,
+                                    fontSize = 12.sp,
+                                    color = OneUiTextSecondary
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PlayerEngineKind.entries.forEach { kind ->
+                                val selected = prefsStore.playerEngine == kind
+                                Surface(
+                                    onClick = {
+                                        if (!selected) {
+                                            AppHaptics.tick()
+                                            prefsStore.updatePlayerEngine(kind)
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (selected) OneUiSelectedFill else OneUiPillSelected
+                                ) {
+                                    Text(
+                                        text = kind.label,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (selected) OneUiOnSelectedFill else OneUiTextPrimary,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -10742,7 +10075,7 @@ private fun VideoFileCard(
 }
 
 // ============================================================================
-// HERO LIBVLC VIDEO PLAYER SCREEN WITH FULL GESTURES, PIP, LOCK & SUBTITLES
+// HERO VIDEO PLAYER SCREEN WITH FULL GESTURES, PIP, LOCK & SUBTITLES
 // ============================================================================
 
 @Immutable
@@ -10817,7 +10150,7 @@ private const val MIN_MARK_BAND_PERCENT = 1.5f
 
 @OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3Api::class)
 @Composable
-internal fun HeroVlcVideoPlayerScreen(
+internal fun HeroVideoPlayerScreen(
     playback: ActiveVideoPlayback,
     prefsStore: ArcPreferencesStore,
     sharedTransitionScope: SharedTransitionScope,
@@ -10866,21 +10199,24 @@ internal fun HeroVlcVideoPlayerScreen(
         audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
     }
 
-    val vlcEngine = remember {
-        ArcVlcPlayerEngine(
+    // One engine per player screen, whichever kind Settings last chose. Episode steps reuse the
+    // instance — the handover ownership rules depend on that — so the choice is read at mount and
+    // a change in Settings applies from the next film that opens.
+    val engine = remember {
+        prefsStore.playerEngine.createEngine(
             context,
-            initialSubtitleLiftPercent = prefsStore.subtitleLiftPercent,
-            initialSubtitleSizePercent = prefsStore.subtitleSizePercent
+            subtitleLiftPercent = prefsStore.subtitleLiftPercent,
+            subtitleSizePercent = prefsStore.subtitleSizePercent
         )
     }
 
     // The two subtitle numbers belong to the viewer, not to this engine, which is built again the next
     // time a film opens.
-    DisposableEffect(vlcEngine, prefsStore) {
-        vlcEngine.onSubtitleStyleChange = { liftPercent, sizePercent ->
+    DisposableEffect(engine, prefsStore) {
+        engine.onSubtitleStyleChange = { liftPercent, sizePercent ->
             prefsStore.updateSubtitleStyle(liftPercent, sizePercent)
         }
-        onDispose { vlcEngine.onSubtitleStyleChange = null }
+        onDispose { engine.onSubtitleStyleChange = null }
     }
 
     var showControls by remember { mutableStateOf(true) }
@@ -10985,7 +10321,7 @@ internal fun HeroVlcVideoPlayerScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            vlcEngine.addExternalSubtitle(uri)
+            engine.addExternalSubtitle(uri)
         }
     }
 
@@ -11064,12 +10400,12 @@ internal fun HeroVlcVideoPlayerScreen(
     // and gating on `openedMedia` left that stretch with no overlay at all — the transport row up over an
     // empty band, which is what the first seconds of a film looked like.
     val isWaitingForFirstFrame = !openGaveUp && (isAskingTelegram ||
-        ((cloudSource != null || openedMedia != null) && !vlcEngine.isFirstFrameRendered))
+        ((cloudSource != null || openedMedia != null) && !engine.isFirstFrameRendered))
 
     // Every state in which the picture is held and nothing is being played. The transport row stands
     // down for all of them: there is no position to move while the player has no media, and the row
     // sits exactly where the loading overlay puts the film's title.
-    val isWaitingForPicture = isWaitingForFirstFrame || vlcEngine.isSeekWaiting || vlcEngine.isBuffering
+    val isWaitingForPicture = isWaitingForFirstFrame || engine.isSeekWaiting || engine.isBuffering
 
     // Read straight from the observed map, so a lookup that lands while the film is already loading
     // puts its wordmark on screen without anything needing to ask again. Hidden when the controls are
@@ -11120,7 +10456,7 @@ internal fun HeroVlcVideoPlayerScreen(
         // step is the viewer saying they are done with this film, and everything below can take a long
         // time — a cold copy is up to two head waits — none of which used to be a reason for its credits
         // to keep playing under the next episode's name.
-        vlcEngine.standDown()
+        engine.standDown()
         // A fresh open owns the screen again, whatever the last one of these was left holding: the pill
         // it explained, the retry that went with it, and the verdict that there was nothing to play.
         // [openAttempt] comes through here too, which is what takes the failure sentence off screen when
@@ -11212,7 +10548,7 @@ internal fun HeroVlcVideoPlayerScreen(
         // in it, so its ending needs no evidence behind it and its play head is believed outright.
         val streamWasWholeOnDisk = video.uri != Uri.EMPTY || keptHandle != null ||
             streamUri.scheme == "http" || streamUri.scheme == "https"
-        vlcEngine.loadAndPlay(media, startPositionMs = savedResumePos, wholeFileOnDisk = streamWasWholeOnDisk)
+        engine.loadAndPlay(media, startPositionMs = savedResumePos, wholeFileOnDisk = streamWasWholeOnDisk)
         if (savedResumePos > ResumeRules.MIN_RESUME_POSITION_MS) {
             gestureHudText = "Resumed from ${formatDuration(savedResumePos)}"
         }
@@ -11229,8 +10565,8 @@ internal fun HeroVlcVideoPlayerScreen(
     // libVLC took this file in hand and refused it, which is a different thing from going quiet: a
     // truncated upload and a codec this build cannot open both land here, and both are answered by the
     // other copy of the part rather than by a re-open of bytes that will never play.
-    LaunchedEffect(vlcEngine.openRefused, video.id) {
-        if (!vlcEngine.openRefused) return@LaunchedEffect
+    LaunchedEffect(engine.openRefused, video.id) {
+        if (!engine.openRefused) return@LaunchedEffect
         if (!tryAnotherCopy("That file would not open here. Playing another copy.")) {
             openGaveUp = true
             gestureHudSticky = true
@@ -11238,6 +10574,17 @@ internal fun HeroVlcVideoPlayerScreen(
                 else "This file would not open on this phone."
             // Asking again of a player that has already read this container and refused it would only
             // spend another round trip on the same answer, so this sentence has no button under it.
+            hudOffersRetry = false
+        }
+    }
+
+    // If a recovery restart succeeds after an earlier refusal, clear the sticky error banner and
+    // unlock controls as soon as the first frame actually paints.
+    LaunchedEffect(engine.isFirstFrameRendered, video.id) {
+        if (engine.isFirstFrameRendered && openGaveUp) {
+            openGaveUp = false
+            gestureHudSticky = false
+            gestureHudText = null
             hudOffersRetry = false
         }
     }
@@ -11253,7 +10600,7 @@ internal fun HeroVlcVideoPlayerScreen(
         val source = cloudSource ?: return@LaunchedEffect
         val repository = cloudRepository ?: return@LaunchedEffect
         val caption = runCatching { repository.captionFileFor(source) }.getOrNull() ?: return@LaunchedEffect
-        vlcEngine.showCaption(Uri.fromFile(caption))
+        engine.showCaption(Uri.fromFile(caption))
         gestureHudText = "Subtitle from your shelf"
     }
 
@@ -11261,15 +10608,17 @@ internal fun HeroVlcVideoPlayerScreen(
      * A cloud file is only ever partly on disk, so the player reports where it is reading and the
      * download window is dragged along behind that. Local files never install this.
      */
-    DisposableEffect(vlcEngine, cloudSource, cloudRepository) {
+    DisposableEffect(engine, cloudSource, cloudRepository) {
         val source = cloudSource
         val repository = cloudRepository
         if (source == null || repository == null) {
-            vlcEngine.onStreamPosition = null
-            vlcEngine.onCloudSeek = null
+            engine.onStreamPosition = null
+            engine.onCloudSeek = null
+            engine.onAwaitReadableBytes = null
             onDispose {
-                vlcEngine.onStreamPosition = null
-                vlcEngine.onCloudSeek = null
+                engine.onStreamPosition = null
+                engine.onCloudSeek = null
+                engine.onAwaitReadableBytes = null
             }
         } else {
             // One collector that always picks up the newest position. A drag reports a tick per frame,
@@ -11282,7 +10631,7 @@ internal fun HeroVlcVideoPlayerScreen(
                     // While the player is catching up to a position it was sent to, its own reports are
                     // about where it came from, and aiming the window from them cancels the fetch that
                     // position is waiting on.
-                    if (vlcEngine.isCatchingUpToItsPosition) return@collect
+                    if (engine.isCatchingUpToItsPosition) return@collect
                     runCatching { repository.advanceWindow(source, bytes) }
                         .onFailure { android.util.Log.w("ArcCloud", "window advance failed", it) }
                 }
@@ -11290,16 +10639,16 @@ internal fun HeroVlcVideoPlayerScreen(
             // A file sent as a document carries no duration in Telegram's metadata, so the play
             // head can only be turned into a byte offset once the player has opened the container.
             val playLength: () -> Long = {
-                source.durationMs.takeIf { it > 0L } ?: vlcEngine.durationMs.takeIf { it > 1_000L } ?: 0L
+                source.durationMs.takeIf { it > 0L } ?: engine.durationMs.takeIf { it > 1_000L } ?: 0L
             }
-            vlcEngine.onStreamPosition = listener@{ positionMs ->
+            engine.onStreamPosition = listener@{ positionMs ->
                 // The window follows the head, so it follows the part that owns the head. A step re-binds
                 // this listener to the incoming file a moment before the engine puts the outgoing one down,
                 // and that one tick — the old play head scaled by the new film's length — aims the incoming
                 // window deep inside a file whose head nobody has asked for yet, breaking off the very
                 // fetch the open is waiting on. Measured as a cold step: the first budget expired, the
                 // record was dropped as stale, and the second one had to fetch the head again.
-                if (vlcEngine.headOwnerVideoId != video.id) return@listener
+                if (engine.headOwnerVideoId != video.id) return@listener
                 val durationMs = playLength()
                 if (durationMs == 0L) return@listener
                 readBytes.value = repository.cachedByteOffset(source, positionMs, durationMs)
@@ -11307,7 +10656,7 @@ internal fun HeroVlcVideoPlayerScreen(
             // A seek cannot wait for the next tick the way playback can: the play head lands in a
             // hole, and the player reads a hole as the end of the media with nothing left to recover
             // it. So the bytes go first and the seek follows them.
-            vlcEngine.onCloudSeek = gate@{ positionMs ->
+            engine.onCloudSeek = gate@{ positionMs ->
                 val durationMs = playLength()
                 if (durationMs == 0L) return@gate true
                 val bytes = repository.awaitByteOffsetForSeek(source, positionMs, durationMs)
@@ -11317,9 +10666,13 @@ internal fun HeroVlcVideoPlayerScreen(
                 if (!arrived) gestureHudText = "Telegram is slow to deliver that part."
                 arrived
             }
+            engine.onAwaitReadableBytes = { offsetBytes ->
+                repository.awaitReadableBytes(source, offsetBytes)
+            }
             onDispose {
-                vlcEngine.onStreamPosition = null
-                vlcEngine.onCloudSeek = null
+                engine.onStreamPosition = null
+                engine.onCloudSeek = null
+                engine.onAwaitReadableBytes = null
                 watcher.cancel()
             }
         }
@@ -11338,7 +10691,7 @@ internal fun HeroVlcVideoPlayerScreen(
      * for the part again has to be given the attempts afresh, or the retry re-opens the film and then
      * reads the same spent ladder straight back into the sentence already on screen.
      */
-    LaunchedEffect(cloudSource, cloudRepository, vlcEngine, openAttempt) {
+    LaunchedEffect(cloudSource, cloudRepository, engine, openAttempt) {
         val source = cloudSource ?: return@LaunchedEffect
         val repository = cloudRepository ?: return@LaunchedEffect
         // [BufferGuard.NEVER] is Long.MIN_VALUE, so subtracting it wraps past zero and prints an age
@@ -11355,8 +10708,8 @@ internal fun HeroVlcVideoPlayerScreen(
         var headMovedAtMs = BufferGuard.NEVER
         var pausedPumpStopped = false
         while (true) {
-            val durationMs = vlcEngine.durationMs
-            val headMs = vlcEngine.resumablePositionMs
+            val durationMs = engine.durationMs
+            val headMs = engine.resumablePositionMs
             val now = SystemClock.elapsedRealtime()
             // A new moment on the scrubber, not a report arriving, is what says the picture is alive. A
             // decoder working slower than real time still moves its head every second, and reading that
@@ -11380,21 +10733,21 @@ internal fun HeroVlcVideoPlayerScreen(
             }
             val guard = BufferGuard.Snapshot(
                 nowMs = now,
-                lastTickMs = vlcEngine.lastTickAtMs,
+                lastTickMs = engine.lastTickAtMs,
                 headMovedAtMs = headMovedAtMs,
-                playing = vlcEngine.isPlaying,
-                stoppedOnPurpose = vlcEngine.stoppedOnPurpose,
-                seeking = vlcEngine.isSeekWaiting,
+                playing = engine.isPlaying,
+                stoppedOnPurpose = engine.stoppedOnPurpose,
+                seeking = engine.isSeekWaiting,
                 watchedMs = headMs,
                 durationMs = durationMs,
                 fileComplete = repository.progress.value[source.fileId]?.isComplete == true,
-                playOwedSinceMs = vlcEngine.playOwedSinceMs,
-                firstFrameRendered = vlcEngine.isFirstFrameRendered
+                playOwedSinceMs = engine.playOwedSinceMs,
+                firstFrameRendered = engine.isFirstFrameRendered
             )
             val stalled = durationMs > 1L && BufferGuard.isStalled(guard)
             if (!stalled) {
                 stalledSinceMs = BufferGuard.NEVER
-                vlcEngine.isBuffering = false
+                engine.isBuffering = false
                 theTailNeverArrived = false
                 // The line this loop put up describes a wait, so it goes when the wait does. Left up,
                 // it outlives the stall and sits over a film that is playing, with nothing on screen
@@ -11406,10 +10759,10 @@ internal fun HeroVlcVideoPlayerScreen(
                     hudOffersRetry = false
                 }
             } else {
-                vlcEngine.isBuffering = true
+                engine.isBuffering = true
                 // Only the fake end is ours to undo. A scrubber the viewer moved during the wait is a
                 // position they chose, and dragging it back every second would be the app arguing.
-                if (vlcEngine.currentPositionMs == vlcEngine.durationMs) vlcEngine.holdAtLastFrame()
+                if (engine.currentPositionMs == engine.durationMs) engine.holdAtLastFrame()
                 val headBytes = repository.cachedByteOffset(source, headMs, durationMs)
                 runCatching { repository.advanceWindow(source, headBytes) }
                     .onFailure { android.util.Log.w("ArcCloud", "stall pump failed", it) }
@@ -11424,10 +10777,10 @@ internal fun HeroVlcVideoPlayerScreen(
                     android.util.Log.i(
                         "ArcCloud",
                         "stall seen at ${headMs}ms headBytes=$headBytes settled=$settled " +
-                            "playing=${vlcEngine.isPlaying} firstFrame=${vlcEngine.isFirstFrameRendered} " +
-                            "seekWaiting=${vlcEngine.isSeekWaiting} duration=${durationMs} " +
-                            "headMovedAgo=${ago(now, headMovedAtMs)} tickedAgo=${ago(now, vlcEngine.lastTickAtMs)} " +
-                            "owedSince=${vlcEngine.playOwedSinceMs} aim=$lastAimMs"
+                            "playing=${engine.isPlaying} firstFrame=${engine.isFirstFrameRendered} " +
+                            "seekWaiting=${engine.isSeekWaiting} duration=${durationMs} " +
+                            "headMovedAgo=${ago(now, headMovedAtMs)} tickedAgo=${ago(now, engine.lastTickAtMs)} " +
+                            "owedSince=${engine.playOwedSinceMs} aim=$lastAimMs"
                     )
                 }
                 if (BufferGuard.shouldRestart(
@@ -11451,13 +10804,13 @@ internal fun HeroVlcVideoPlayerScreen(
                             "stall restart #$restarts at ${targetMs}ms (head was ${headMs}ms) " +
                                 "with $settled settled bytes ahead"
                         )
-                        vlcEngine.loadAndPlay(media, startPositionMs = targetMs)
+                        engine.loadAndPlay(media, startPositionMs = targetMs)
                     }
                 }
                 val starved = BufferGuard.isStarvedAtTheEnd(
                     nowMs = now,
                     stalledSinceMs = stalledSinceMs,
-                    playHeadRanIntoAHole = vlcEngine.endWasAHole
+                    playHeadRanIntoAHole = engine.endWasAHole
                 )
                 // The way out goes where the sentence does, and only where it does: a part still filling
                 // its hole has a pump that may yet bring it, and offering to leave then would be the app
@@ -11485,14 +10838,14 @@ internal fun HeroVlcVideoPlayerScreen(
             // it forward past the pause point, then stops. Its own branch, and not the stall one above,
             // because that one puts a buffering screen over the picture and presses play again when its
             // bytes land, and a film somebody stopped wants neither of those.
-            if (vlcEngine.pausedByViewer) {
+            if (engine.pausedByViewer) {
                 // Only while the screen is on and the film is on screen. This is cushion for a wait
                 // beside the phone, not a download to finish later — the keep queue is what survives a
                 // pocket, and it survives it on purpose.
                 if (!pausedPumpStopped &&
                     lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
                     openedMedia != null &&
-                    durationMs > 1L && !vlcEngine.isSeekWaiting && !vlcEngine.isCatchingUpToItsPosition
+                    durationMs > 1L && !engine.isSeekWaiting && !engine.isCatchingUpToItsPosition
                 ) {
                     val headBytes = repository.cachedByteOffset(source, headMs, durationMs)
                     val pump = runCatching {
@@ -11524,15 +10877,15 @@ internal fun HeroVlcVideoPlayerScreen(
      * reports instead the two facts a viewer can judge: how much of the film is on the device, and how
      * fast that number is climbing.
      */
-    LaunchedEffect(vlcEngine.isSeekWaiting, vlcEngine.isBuffering, isWaitingForFirstFrame, cloudSource?.fileId, cloudRepository) {
+    LaunchedEffect(engine.isSeekWaiting, engine.isBuffering, isWaitingForFirstFrame, cloudSource?.fileId, cloudRepository) {
         val source = cloudSource
         val repository = cloudRepository
-        val waiting = vlcEngine.isSeekWaiting || vlcEngine.isBuffering || isWaitingForFirstFrame
+        val waiting = engine.isSeekWaiting || engine.isBuffering || isWaitingForFirstFrame
         if (!waiting || source == null || repository == null) {
             return@LaunchedEffect
         }
         val meter = ByteRate()
-        while (vlcEngine.isSeekWaiting || vlcEngine.isBuffering || isWaitingForFirstFrame) {
+        while (engine.isSeekWaiting || engine.isBuffering || isWaitingForFirstFrame) {
             // Ask, rather than only report. Once the film has a duration the play head's ticks drag
             // the window along and the stall watchdog covers a stopped head, but neither of them runs
             // while the player is still trying to open: the ticks need a duration to turn a moment
@@ -11550,7 +10903,7 @@ internal fun HeroVlcVideoPlayerScreen(
             // Standing down before the player has media is not a gap: until then the resolve path owns
             // the window and is aiming at the file's tail for its cue table. A byte-0 aim from here in
             // that stretch is a second hand on one window, which is how the tail fetch gets starved.
-            if (openedMedia != null && vlcEngine.durationMs <= 1L && !vlcEngine.isCatchingUpToItsPosition) {
+            if (openedMedia != null && engine.durationMs <= 1L && !engine.isCatchingUpToItsPosition) {
                 runCatching { repository.advanceWindow(source, 0L) }
                     .onFailure { android.util.Log.w("ArcCloud", "opening pump failed", it) }
             }
@@ -11570,19 +10923,19 @@ internal fun HeroVlcVideoPlayerScreen(
         }
     }
 
-    LaunchedEffect(vlcEngine.isPlaying, video.id) {
-        mainActivity?.isVideoActivelyPlaying = vlcEngine.isPlaying
-        while (vlcEngine.isPlaying) {
+    LaunchedEffect(engine.isPlaying, video.id) {
+        mainActivity?.isVideoActivelyPlaying = engine.isPlaying
+        while (engine.isPlaying) {
             // Filed against the part the head belongs to rather than the one on screen, because a
             // handover runs the outgoing film for seconds under the incoming part's name and those are
             // not the incoming part's minutes. Measured on the emulator: ten seconds of S1 E3's play
             // head — its own length still in the report — written as S1 E4's resume position, and the
             // next open of E4 seeking straight past its first minute on the strength of it.
-            vlcEngine.headOwnerVideoId?.let { headOwner ->
+            engine.headOwnerVideoId?.let { headOwner ->
                 prefsStore.recordPlaybackProgress(
                     videoId = headOwner,
-                    positionMs = vlcEngine.resumablePositionMs,
-                    durationMs = vlcEngine.durationMs
+                    positionMs = engine.resumablePositionMs,
+                    durationMs = engine.durationMs
                 )
             }
             delay(1500L)
@@ -11601,9 +10954,9 @@ internal fun HeroVlcVideoPlayerScreen(
      * for, and the outgoing film, still running, reaches its own end inside that gap. Measured on the
      * emulator as a stamp for S1 E6 five seconds before Telegram had even answered for it.
      */
-    LaunchedEffect(vlcEngine.isAtEnd) {
-        if (vlcEngine.isAtEnd) {
-            vlcEngine.headOwnerVideoId?.let { videoId -> prefsStore.rememberFinishedAt(videoId) }
+    LaunchedEffect(engine.isAtEnd) {
+        if (engine.isAtEnd) {
+            engine.headOwnerVideoId?.let { videoId -> prefsStore.rememberFinishedAt(videoId) }
         }
     }
 
@@ -11672,7 +11025,7 @@ internal fun HeroVlcVideoPlayerScreen(
             ?.firstOrNull { it.number == partRequest.episode }?.runtimeMinutes
     } ?: timingDetail?.runtimeMinutes ?: 0
     val marksJudgedAgainstMs = when {
-        vlcEngine.durationMs >= ResumeRules.MIN_TRACKABLE_DURATION_MS -> vlcEngine.durationMs
+        engine.durationMs >= ResumeRules.MIN_TRACKABLE_DURATION_MS -> engine.durationMs
         else -> maxOf(
             prefsStore.knownLengths[video.id] ?: 0L,
             cataloguedEpisodeMinutes * 60_000L
@@ -11682,7 +11035,7 @@ internal fun HeroVlcVideoPlayerScreen(
         ?.let { TimingTrust.believe(it, marksJudgedAgainstMs) }
     val skipIntroToMs = partTimings?.introEndMs
     val isSkipIntroOffered = skipIntroToMs != null &&
-        SkipIntro.isOffered(partTimings, vlcEngine.resumablePositionMs)
+        SkipIntro.isOffered(partTimings, engine.resumablePositionMs)
 
     DisposableEffect(video.id) {
         onDispose {
@@ -11690,11 +11043,11 @@ internal fun HeroVlcVideoPlayerScreen(
             // player mid-handover would otherwise retire the outgoing part's last position and hand it
             // to the part whose name was on screen. The credits verdict below stays keyed to this part's
             // own name because [headBelongsTo] already refuses to answer for a head it has not painted.
-            vlcEngine.headOwnerVideoId?.let { headOwner ->
+            engine.headOwnerVideoId?.let { headOwner ->
                 prefsStore.recordPlaybackProgress(
                     videoId = headOwner,
-                    positionMs = vlcEngine.resumablePositionMs,
-                    durationMs = vlcEngine.durationMs
+                    positionMs = engine.resumablePositionMs,
+                    durationMs = engine.durationMs
                 )
             }
             // Walked away from during the roll is a finished part. The player's own end report is the
@@ -11708,29 +11061,29 @@ internal fun HeroVlcVideoPlayerScreen(
             val ownName = MediaNameParser.parse(video.title)
             val timings = prefsStore
                 .timingFor(timingRequestFor(titleCard?.providerId, ownName, timingSeasons))
-                ?.let { TimingTrust.believe(it, vlcEngine.durationMs) }
-            if (timings != null && vlcEngine.headBelongsTo(video.id) &&
-                StoryIsOver.isOver(timings, vlcEngine.resumablePositionMs)
+                ?.let { TimingTrust.believe(it, engine.durationMs) }
+            if (timings != null && engine.headBelongsTo(video.id) &&
+                StoryIsOver.isOver(timings, engine.resumablePositionMs)
             ) {
                 prefsStore.rememberWatchedThroughTheCredits(video.id)
             }
         }
     }
 
-    DisposableEffect(hostView, vlcEngine.isPlaying) {
-        hostView.keepScreenOn = vlcEngine.isPlaying
+    DisposableEffect(hostView, engine.isPlaying) {
+        hostView.keepScreenOn = engine.isPlaying
         onDispose {
             hostView.keepScreenOn = false
             mainActivity?.isVideoActivelyPlaying = false
         }
     }
 
-    DisposableEffect(lifecycleOwner, vlcEngine) {
+    DisposableEffect(lifecycleOwner, engine) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
                 val inPip = activity?.isInPictureInPictureMode == true
                 if (!inPip && !prefsStore.backgroundAudioEnabled) {
-                    vlcEngine.pause()
+                    engine.pause()
                 }
             }
         }
@@ -11752,7 +11105,7 @@ internal fun HeroVlcVideoPlayerScreen(
             pendingSingleTapJob?.cancel()
             multiTapResetJob?.cancel()
             activity?.requestedOrientation = restoreOrientation
-            vlcEngine.release()
+            engine.release()
         }
     }
 
@@ -11814,6 +11167,7 @@ internal fun HeroVlcVideoPlayerScreen(
     var bottomControlsHeight by remember { mutableIntStateOf(0) }
     var topControlsHeight by remember { mutableIntStateOf(0) }
     var nextUpCardHeight by remember { mutableIntStateOf(0) }
+    var tvBottomBarVisible by remember(video.id) { mutableStateOf(false) }
     val nextUpBottom = if (isLandscape) navBarBottom + (if (compactToolbar) 112.dp else 92.dp)
         else with(density) { bottomControlsHeight.toDp() } + 12.dp
     val centerControlsOffset = if (isLandscape) minOf(
@@ -11877,27 +11231,27 @@ internal fun HeroVlcVideoPlayerScreen(
      * boundary. [NextUp] holds that rule and the ones beside it, including the one that keeps a folder
      * queue — whose "next" is simply whatever else was uploaded — out of this entirely.
      */
-    LaunchedEffect(vlcEngine.isAtEnd, video.id, declinedPartId) {
+    LaunchedEffect(engine.isAtEnd, video.id, declinedPartId) {
         nextUpSeconds = 0
         val upcoming = nextVideo
         if (upcoming == null || declinedPartId == video.id) return@LaunchedEffect
         val isOffered = NextUp.shouldOffer(
             NextUp.Snapshot(
-                lastShownMs = vlcEngine.resumablePositionMs,
-                durationMs = vlcEngine.durationMs,
-                waitingForBytes = vlcEngine.isBuffering || vlcEngine.isSeekWaiting,
+                lastShownMs = engine.resumablePositionMs,
+                durationMs = engine.durationMs,
+                waitingForBytes = engine.isBuffering || engine.isSeekWaiting,
                 knowsItsParts = playback.copySlots.isNotEmpty(),
                 hasNextPart = hasNext,
-                headBelongsToThisPart = vlcEngine.isHolding(video.id)
+                headBelongsToThisPart = engine.isHolding(video.id)
             )
         )
-        if (!vlcEngine.isAtEnd || !isOffered) return@LaunchedEffect
+        if (!engine.isAtEnd || !isOffered) return@LaunchedEffect
         for (second in NextUp.COUNTDOWN_SECONDS downTo 1) {
             nextUpSeconds = second
             delay(1_000L)
             // Rewound, paused, or carried on by the stall watchdog: the ending was not the ending after
             // all, and the card has to come off rather than jump the film sideways.
-            if (!vlcEngine.isAtEnd || vlcEngine.stoppedOnPurpose) {
+            if (!engine.isAtEnd || engine.stoppedOnPurpose) {
                 nextUpSeconds = 0
                 return@LaunchedEffect
             }
@@ -11943,16 +11297,16 @@ internal fun HeroVlcVideoPlayerScreen(
         nextUpEarly = false
         if (nextVideo == null || declinedPartId == video.id) return@LaunchedEffect
         while (true) {
-            nextUpEarly = !vlcEngine.isAtEnd && nextUpSeconds == 0 && NextUp.withinEarlyWindow(
+            nextUpEarly = !engine.isAtEnd && nextUpSeconds == 0 && NextUp.withinEarlyWindow(
                 NextUp.Snapshot(
-                    lastShownMs = vlcEngine.resumablePositionMs,
-                    durationMs = vlcEngine.durationMs,
+                    lastShownMs = engine.resumablePositionMs,
+                    durationMs = engine.durationMs,
                     // Deliberately not [VlcEngine.isBuffering]: the freeze this window exists for is
                     // reported as buffering, and that is precisely when the way out has to stay up.
-                    waitingForBytes = vlcEngine.isSeekWaiting,
+                    waitingForBytes = engine.isSeekWaiting,
                     knowsItsParts = playback.copySlots.isNotEmpty(),
                     hasNextPart = hasNext,
-                    headBelongsToThisPart = vlcEngine.isHolding(video.id),
+                    headBelongsToThisPart = engine.isHolding(video.id),
                     theTailNeverArrived = theTailNeverArrived,
                     outroStartMs = partTimings?.outroStartMs
                 )
@@ -11961,7 +11315,7 @@ internal fun HeroVlcVideoPlayerScreen(
         }
     }
 
-    val videoRatio = vlcEngine.videoAspectRatio
+    val videoRatio = engine.videoAspectRatio
     var containerPx by remember { mutableStateOf(IntSize.Zero) }
     // The rect libVLC is told to draw: the largest box of the film's own shape that fits
     // the container. The modes never renegotiate that with the decoder — they only
@@ -12022,7 +11376,7 @@ internal fun HeroVlcVideoPlayerScreen(
                                 pendingSingleTapJob?.cancel()
                                 multiTapSeconds += stepSec
                                 AppHaptics.tick()
-                                vlcEngine.seekByDelta(-stepMs)
+                                engine.seekByDelta(-stepMs)
                                 gestureHudText = "-${multiTapSeconds}s"
                                 multiTapResetJob = coroutineScope.launch {
                                     delay(650L)
@@ -12039,7 +11393,7 @@ internal fun HeroVlcVideoPlayerScreen(
                                 pendingSingleTapJob?.cancel()
                                 multiTapSeconds += stepSec
                                 AppHaptics.tick()
-                                vlcEngine.seekByDelta(stepMs)
+                                engine.seekByDelta(stepMs)
                                 gestureHudText = "+${multiTapSeconds}s"
                                 multiTapResetJob = coroutineScope.launch {
                                     delay(650L)
@@ -12080,7 +11434,7 @@ internal fun HeroVlcVideoPlayerScreen(
                                         multiTapSide = FastSeekSide.LEFT
                                         multiTapSeconds = stepSec
                                         AppHaptics.tick()
-                                        vlcEngine.seekByDelta(-stepMs)
+                                        engine.seekByDelta(-stepMs)
                                         gestureHudText = "-${stepSec}s"
                                         multiTapResetJob = coroutineScope.launch {
                                             delay(650L)
@@ -12092,7 +11446,7 @@ internal fun HeroVlcVideoPlayerScreen(
                                         multiTapSide = FastSeekSide.RIGHT
                                         multiTapSeconds = stepSec
                                         AppHaptics.tick()
-                                        vlcEngine.seekByDelta(stepMs)
+                                        engine.seekByDelta(stepMs)
                                         gestureHudText = "+${stepSec}s"
                                         multiTapResetJob = coroutineScope.launch {
                                             delay(650L)
@@ -12106,7 +11460,7 @@ internal fun HeroVlcVideoPlayerScreen(
                                         // a viewer who taps the middle of the picture is asking to stop the
                                         // film, not to change how big it is drawn.
                                         AppHaptics.click()
-                                        vlcEngine.togglePlayPause()
+                                        engine.togglePlayPause()
                                     }
                                 }
                             }
@@ -12156,7 +11510,7 @@ internal fun HeroVlcVideoPlayerScreen(
                     var mode = ActiveGestureMode.NONE
                     var totalDx = 0f
                     var totalDy = 0f
-                    var seekStartMs = vlcEngine.currentPositionMs
+                    var seekStartMs = engine.currentPositionMs
                     var seekPreviewMs = seekStartMs
 
                     do {
@@ -12188,7 +11542,7 @@ internal fun HeroVlcVideoPlayerScreen(
                             if (mode == ActiveGestureMode.NONE) {
                                 if (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop) {
                                     mode = if (abs(totalDx) > abs(totalDy) * 1.25f) {
-                                        seekStartMs = vlcEngine.currentPositionMs
+                                        seekStartMs = engine.currentPositionMs
                                         ActiveGestureMode.HORIZONTAL_SEEK
                                     } else if (showControls &&
                                         (startY < topControlsHeight || startY > screenH - bottomControlsHeight)
@@ -12239,13 +11593,13 @@ internal fun HeroVlcVideoPlayerScreen(
                                     if (pctInt <= 100) {
                                         val targetStreamVol = ((pctInt / 100f) * maxSystemVolume).roundToInt().coerceIn(0, maxSystemVolume)
                                         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetStreamVol, 0)
-                                        vlcEngine.setSoftwareBoost(100)
+                                        engine.setSoftwareBoost(100)
                                         isBoostGauge = false
                                         gestureGaugeFraction = pctInt / 100f
                                         gestureHudText = "Volume $pctInt%"
                                     } else {
                                         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, maxSystemVolume, 0)
-                                        vlcEngine.setSoftwareBoost(pctInt)
+                                        engine.setSoftwareBoost(pctInt)
                                         isBoostGauge = true
                                         gestureGaugeFraction = (pctInt - 100) / 100f
                                         gestureHudText = "Boost $pctInt%"
@@ -12255,7 +11609,7 @@ internal fun HeroVlcVideoPlayerScreen(
                                 ActiveGestureMode.HORIZONTAL_SEEK -> {
                                     change.consume()
                                     val deltaSeekMs = ((totalDx / screenW) * 90_000f).toLong()
-                                    seekPreviewMs = (seekStartMs + deltaSeekMs).coerceIn(0L, vlcEngine.durationMs)
+                                    seekPreviewMs = (seekStartMs + deltaSeekMs).coerceIn(0L, engine.durationMs)
                                     val sign = if (deltaSeekMs >= 0L) "+" else "-"
                                     gestureHudText = "$sign${formatDuration(abs(deltaSeekMs))} (${formatDuration(seekPreviewMs)})"
                                 }
@@ -12275,7 +11629,7 @@ internal fun HeroVlcVideoPlayerScreen(
                     // The seek lands when the finger lifts, the same as the scrubber. Seeking per
                     // frame would mean one download window per frame on a cloud file.
                     if (mode == ActiveGestureMode.HORIZONTAL_SEEK) {
-                        vlcEngine.seekTo(seekPreviewMs)
+                        engine.seekTo(seekPreviewMs)
                     }
 
                     gestureGaugeFraction = null
@@ -12363,7 +11717,7 @@ internal fun HeroVlcVideoPlayerScreen(
                         if (dragOffsetY.value > dismissThresholdPx) {
                             android.util.Log.i("ArcPlayer", "player closed: dragged ${dragOffsetY.value}px")
                             if (!prefsStore.backgroundAudioEnabled) {
-                                vlcEngine.pause()
+                                engine.pause()
                             }
                             onDismiss()
                         } else {
@@ -12434,7 +11788,7 @@ internal fun HeroVlcVideoPlayerScreen(
                         .align(Alignment.Center)
                         .aspectRatio(videoRatio)
                         .graphicsLayer {
-                            val verticalCompensation = vlcEngine.videoVerticalCompensation
+                            val verticalCompensation = engine.videoVerticalCompensation
                             transformOrigin = TransformOrigin(
                                 0.5f,
                                 if (verticalCompensation > 1f) 0f else 0.5f
@@ -12462,7 +11816,7 @@ internal fun HeroVlcVideoPlayerScreen(
                             }
                         }
                         .onSizeChanged { intSize ->
-                            vlcEngine.updateSurfaceSize(intSize.width, intSize.height)
+                            engine.updateSurfaceSize(intSize.width, intSize.height)
                         }
                 ) {
                     AndroidView(
@@ -12472,17 +11826,17 @@ internal fun HeroVlcVideoPlayerScreen(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
                                 )
-                                vlcEngine.attachTextureView(this)
+                                engine.attachTextureView(this)
                             }
                         },
                         update = { textureView ->
-                            vlcEngine.attachTextureView(textureView)
+                            engine.attachTextureView(textureView)
                         },
                         modifier = Modifier.fillMaxSize()
                     )
                 }
 
-                if (!vlcEngine.isFirstFrameRendered || isTransitionRunning) {
+                if (!engine.isFirstFrameRendered || isTransitionRunning) {
                     // What the film wears until its first frame exists. This used to be a flat grey
                     // panel with a drawn film strip on it, which reads as a broken player rather than a
                     // waiting one — and the wide shot that says what the film is has been on the device
@@ -12546,9 +11900,72 @@ internal fun HeroVlcVideoPlayerScreen(
             }
         }
 
+        // Overlay engines anchor captions to the screen rather than the scaled picture box so original
+        // fit and zoom-to-fill keep subtitles at the same bottom-of-screen spot, lifting smoothly above
+        // the seekbar whenever player controls are up.
+        engine.subtitleOverlay?.let { overlay ->
+            val phoneControlsShowing = !tvMode && !isControlsLocked && !isInPipMode &&
+                showControls && dragProgress < 0.05f && !animatedVisibilityScope.transition.isRunning
+            val lockedPillShowing = !tvMode && isControlsLocked && showControls && !isInPipMode
+            val bottomInset = if (isInPipMode || tvMode) 0.dp else navBarBottom
+            val horizontalPadLeft = when {
+                isInPipMode -> 8.dp
+                tvMode -> 32.dp
+                else -> controlsLeft
+            }
+            val horizontalPadRight = when {
+                isInPipMode -> 8.dp
+                tvMode -> 32.dp
+                else -> controlsRight
+            }
+            val overlayHeightDp = (configuration.screenHeightDp.dp - bottomInset).coerceAtLeast(0.dp)
+            val effectiveLiftPercent =
+                (SUBTITLE_BASE_MARGIN_PERCENT + engine.subtitleLiftPercent).coerceIn(0, SUBTITLE_LIFT_MAX_PERCENT)
+            val effectiveUserBottomDp = overlayHeightDp * (effectiveLiftPercent / 100f)
+            val requiredAboveInsetDp = when {
+                isInPipMode -> 0.dp
+                tvMode && tvBottomBarVisible -> 184.dp
+                phoneControlsShowing && trackSheet == TrackSheet.NONE -> if (isLandscape) {
+                    if (compactToolbar) 116.dp else 100.dp
+                } else {
+                    maxOf(124.dp, with(density) { bottomControlsHeight.toDp() } - navBarBottom - 24.dp)
+                }
+                lockedPillShowing -> 76.dp
+                else -> 0.dp
+            }
+            val targetSubtitleLiftDp = (requiredAboveInsetDp - effectiveUserBottomDp).coerceAtLeast(0.dp)
+            val subtitleControlsLiftDp by animateDpAsState(
+                targetValue = targetSubtitleLiftDp,
+                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                label = "subtitleControlsLift"
+            )
+            AndroidView(
+                factory = {
+                    (overlay.parent as? ViewGroup)?.removeView(overlay)
+                    overlay
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(
+                        start = horizontalPadLeft,
+                        end = horizontalPadRight,
+                        bottom = bottomInset
+                    )
+                    .graphicsLayer {
+                        val transitionRunning = animatedVisibilityScope.transition.isRunning
+                        alpha = if (transitionRunning || !engine.isFirstFrameRendered) {
+                            0f
+                        } else {
+                            (1f - dragProgress).coerceIn(0f, 1f)
+                        }
+                        translationY = -subtitleControlsLiftDp.toPx() + dragOffsetY.value
+                    }
+            )
+        }
+
         if (tvMode) {
             TvPlayerControls(
-                engine = vlcEngine,
+                engine = engine,
                 videoId = video.id,
                 title = playerTitle,
                 subtitle = playerSubtitle,
@@ -12568,7 +11985,7 @@ internal fun HeroVlcVideoPlayerScreen(
                 creditsStartMs = partTimings?.outroStartMs,
                 creditsEndMs = partTimings?.outroEndMs,
                 onSkipIntro = if (isSkipIntroOffered) {
-                    { skipIntroToMs?.let(vlcEngine::seekTo); Unit }
+                    { skipIntroToMs?.let(engine::seekTo); Unit }
                 } else null,
                 nextLabel = nextVideo?.let { NextUp.labelFor(it.title) },
                 onNext = nextVideo?.takeIf { hasNext }?.let { upcoming ->
@@ -12588,8 +12005,9 @@ internal fun HeroVlcVideoPlayerScreen(
                 },
                 subtitleLiftStepPercent = SUBTITLE_LIFT_STEP_PERCENT,
                 subtitleSizeStepPercent = SUBTITLE_SIZE_STEP_PERCENT,
+                onBottomBarVisibleChanged = { tvBottomBarVisible = it },
                 onDismiss = {
-                    if (!prefsStore.backgroundAudioEnabled) vlcEngine.pause()
+                    if (!prefsStore.backgroundAudioEnabled) engine.pause()
                     onDismiss()
                 }
             )
@@ -12764,7 +12182,7 @@ internal fun HeroVlcVideoPlayerScreen(
                     IconButton(
                         onClick = {
                             android.util.Log.i("ArcPlayer", "player closed: back arrow")
-                            if (!prefsStore.backgroundAudioEnabled) vlcEngine.pause()
+                            if (!prefsStore.backgroundAudioEnabled) engine.pause()
                             onDismiss()
                         }
                     ) {
@@ -12832,15 +12250,15 @@ internal fun HeroVlcVideoPlayerScreen(
                             )
                         }
                         PlayerControlButton(
-                            contentDescription = if (vlcEngine.isPlaying) "Pause" else "Play",
+                            contentDescription = if (engine.isPlaying) "Pause" else "Play",
                             size = 64.dp,
                             onClick = {
                                 AppHaptics.click()
-                                vlcEngine.togglePlayPause()
+                                engine.togglePlayPause()
                             }
                         ) {
                             Icon(
-                                imageVector = if (vlcEngine.isPlaying) HugeIcons.Pause else HugeIcons.Play,
+                                imageVector = if (engine.isPlaying) HugeIcons.Pause else HugeIcons.Play,
                                 contentDescription = null,
                                 tint = Color.White,
                                 modifier = Modifier.size(32.dp)
@@ -12963,12 +12381,12 @@ internal fun HeroVlcVideoPlayerScreen(
                     }
 
                     LaunchedEffect(previewSession) {
-                        previewSession?.warmUp(vlcEngine.currentPositionMs)
+                        previewSession?.warmUp(engine.currentPositionMs)
                     }
 
                     val currentScrubFraction = scrubFraction
-                        ?: (vlcEngine.currentPositionMs.toFloat() / vlcEngine.durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                    val scrubTargetMs = (currentScrubFraction * vlcEngine.durationMs).toLong().coerceIn(0L, vlcEngine.durationMs)
+                        ?: (engine.currentPositionMs.toFloat() / engine.durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                    val scrubTargetMs = (currentScrubFraction * engine.durationMs).toLong().coerceIn(0L, engine.durationMs)
                     val bucketMs = remember(scrubTargetMs) { (scrubTargetMs / 2500L) * 2500L }
 
                     var previewBitmap by remember(localMediaUri) { mutableStateOf<Bitmap?>(null) }
@@ -12984,13 +12402,13 @@ internal fun HeroVlcVideoPlayerScreen(
                         val cached = SeekPreviewCache.get(localMediaUri, bucketMs)
                         if (cached != null) {
                             previewBitmap = cached
-                            previewSession.prefetchNeighbors(bucketMs, vlcEngine.durationMs)
+                            previewSession.prefetchNeighbors(bucketMs, engine.durationMs)
                             return@LaunchedEffect
                         }
                         val frame = previewSession.getFrame(bucketMs)
                         if (frame != null) {
                             previewBitmap = frame
-                            previewSession.prefetchNeighbors(bucketMs, vlcEngine.durationMs)
+                            previewSession.prefetchNeighbors(bucketMs, engine.durationMs)
                         }
                     }
 
@@ -13102,7 +12520,7 @@ internal fun HeroVlcVideoPlayerScreen(
 
                         Slider(
                             value = scrubFraction
-                                ?: (vlcEngine.currentPositionMs.toFloat() / vlcEngine.durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f),
+                                ?: (engine.currentPositionMs.toFloat() / engine.durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f),
                             onValueChange = { fraction ->
                                 scrubFraction = fraction
                                 // A tick every 3.5% of the run. Denser than that and a long drag buzzes
@@ -13118,7 +12536,7 @@ internal fun HeroVlcVideoPlayerScreen(
                                 scrubFraction = null
                                 if (fraction != null) {
                                     AppHaptics.click()
-                                    vlcEngine.seekTo((fraction * vlcEngine.durationMs).toLong())
+                                    engine.seekTo((fraction * engine.durationMs).toLong())
                                 }
                             },
                             interactionSource = seekbarInteractionSource,
@@ -13149,7 +12567,7 @@ internal fun HeroVlcVideoPlayerScreen(
                                     // first watch of a cold file. Until there is a real length to place
                                     // them on, nothing is drawn — a band at the wrong position is worse
                                     // than no band, and it is a position the viewer will drag through.
-                                    val markScaleMs = vlcEngine.durationMs
+                                    val markScaleMs = engine.durationMs
                                     if (markScaleMs >= ResumeRules.MIN_TRACKABLE_DURATION_MS) {
                                         val markFraction: (Long) -> Float = {
                                             (it.toFloat() / markScaleMs).coerceIn(0f, 1f)
@@ -13201,8 +12619,8 @@ internal fun HeroVlcVideoPlayerScreen(
                                     // stopped picture with bytes quietly arriving behind it looks
                                     // exactly like a player that has given up.
                                     val bufferedEnd = (pausedBufferedToMs.toFloat() /
-                                        vlcEngine.durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                                    if (vlcEngine.pausedByViewer && bufferedEnd > slider.value) {
+                                        engine.durationMs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                                    if (engine.pausedByViewer && bufferedEnd > slider.value) {
                                         drawLine(
                                             color = Color.White.copy(alpha = 0.62f),
                                             start = playedEnd,
@@ -13241,7 +12659,7 @@ internal fun HeroVlcVideoPlayerScreen(
                                 .semantics { contentDescription = "Playback position" }
                         )
                     }
-                    val timeText = "${formatDuration(scrubFraction?.let { (it * vlcEngine.durationMs).toLong() } ?: vlcEngine.currentPositionMs)} / ${formatDuration(vlcEngine.durationMs)}"
+                    val timeText = "${formatDuration(scrubFraction?.let { (it * engine.durationMs).toLong() } ?: engine.currentPositionMs)} / ${formatDuration(engine.durationMs)}"
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -13371,7 +12789,7 @@ internal fun HeroVlcVideoPlayerScreen(
                 .padding(start = controlsLeft, end = controlsRight, bottom = nextUpBottom)
         ) {
             Surface(
-                onClick = { skipIntroToMs?.let(vlcEngine::seekTo) },
+                onClick = { skipIntroToMs?.let(engine::seekTo) },
                 shape = RoundedCornerShape(18.dp),
                 color = Color.Black.copy(alpha = 0.78f),
                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))
@@ -13473,21 +12891,21 @@ internal fun HeroVlcVideoPlayerScreen(
                     color = Color.White
                 )
                 Spacer(modifier = Modifier.height(6.dp))
-                if (vlcEngine.audioTracks.isEmpty()) {
+                if (engine.audioTracks.isEmpty()) {
                     Text(
                         text = "Default Audio",
                         fontSize = 12.5.sp,
                         color = Color.White.copy(alpha = 0.65f)
                     )
                 } else {
-                    vlcEngine.audioTracks.forEach { track ->
-                        val isSelected = track.id == vlcEngine.selectedAudioTrackId
+                    engine.audioTracks.forEach { track ->
+                        val isSelected = track.id == engine.selectedAudioTrackId
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (isSelected) Color.White.copy(alpha = 0.14f) else Color.Transparent)
-                                .clickable { vlcEngine.selectAudioTrack(track.id) }
+                                .clickable { engine.selectAudioTrack(track.id) }
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -13536,20 +12954,20 @@ internal fun HeroVlcVideoPlayerScreen(
                 }
 
                 Spacer(modifier = Modifier.height(6.dp))
-                if (vlcEngine.subtitleTracks.isEmpty()) {
+                if (engine.subtitleTracks.isEmpty()) {
                     Text(
                         text = "No embedded subtitles",
                         fontSize = 12.5.sp,
                         color = Color.White.copy(alpha = 0.65f)
                     )
                 } else {
-                    val isDisabledSelected = vlcEngine.selectedSubtitleTrackId == -1
+                    val isDisabledSelected = engine.selectedSubtitleTrackId == -1
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .background(if (isDisabledSelected) Color.White.copy(alpha = 0.14f) else Color.Transparent)
-                            .clickable { vlcEngine.selectSubtitleTrack(-1) }
+                            .clickable { engine.selectSubtitleTrack(-1) }
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -13561,14 +12979,14 @@ internal fun HeroVlcVideoPlayerScreen(
                         )
                     }
 
-                    vlcEngine.subtitleTracks.filter { it.id != -1 }.forEach { sub ->
-                        val isSelected = sub.id == vlcEngine.selectedSubtitleTrackId
+                    engine.subtitleTracks.filter { it.id != -1 }.forEach { sub ->
+                        val isSelected = sub.id == engine.selectedSubtitleTrackId
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (isSelected) Color.White.copy(alpha = 0.14f) else Color.Transparent)
-                                .clickable { vlcEngine.selectSubtitleTrack(sub.id) }
+                                .clickable { engine.selectSubtitleTrack(sub.id) }
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -13590,22 +13008,22 @@ internal fun HeroVlcVideoPlayerScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Subtitle Sync: ${vlcEngine.subtitleDelayMs} ms",
+                        text = "Subtitle Sync: ${engine.subtitleDelayMs} ms",
                         fontSize = 12.5.sp,
                         color = Color.White.copy(alpha = 0.85f)
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         PlayerChipButton(
                             text = "-100ms",
-                            onClick = { vlcEngine.adjustSubtitleDelay(-100L) }
+                            onClick = { engine.adjustSubtitleDelay(-100L) }
                         )
                         PlayerChipButton(
                             text = "Reset",
-                            onClick = { vlcEngine.adjustSubtitleDelay(0L) }
+                            onClick = { engine.adjustSubtitleDelay(0L) }
                         )
                         PlayerChipButton(
                             text = "+100ms",
-                            onClick = { vlcEngine.adjustSubtitleDelay(100L) }
+                            onClick = { engine.adjustSubtitleDelay(100L) }
                         )
                     }
                 }
@@ -13623,9 +13041,9 @@ internal fun HeroVlcVideoPlayerScreen(
                 ) {
                     Text(
                         text = when {
-                            vlcEngine.subtitleLiftPercent == 0 -> "Subtitle Position: Default"
-                            vlcEngine.subtitleLiftPercent > 0 -> "Subtitle Position: +${vlcEngine.subtitleLiftPercent}%"
-                            else -> "Subtitle Position: ${vlcEngine.subtitleLiftPercent}%"
+                            engine.subtitleLiftPercent == 0 -> "Subtitle Position: Default"
+                            engine.subtitleLiftPercent > 0 -> "Subtitle Position: +${engine.subtitleLiftPercent}%"
+                            else -> "Subtitle Position: ${engine.subtitleLiftPercent}%"
                         },
                         fontSize = 12.5.sp,
                         color = Color.White.copy(alpha = 0.85f)
@@ -13633,15 +13051,15 @@ internal fun HeroVlcVideoPlayerScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         PlayerChipButton(
                             text = "-4%",
-                            onClick = { vlcEngine.adjustSubtitleLift(-SUBTITLE_LIFT_STEP_PERCENT) }
+                            onClick = { engine.adjustSubtitleLift(-SUBTITLE_LIFT_STEP_PERCENT) }
                         )
                         PlayerChipButton(
                             text = "Reset",
-                            onClick = { vlcEngine.resetSubtitleLift() }
+                            onClick = { engine.resetSubtitleLift() }
                         )
                         PlayerChipButton(
                             text = "+4%",
-                            onClick = { vlcEngine.adjustSubtitleLift(SUBTITLE_LIFT_STEP_PERCENT) }
+                            onClick = { engine.adjustSubtitleLift(SUBTITLE_LIFT_STEP_PERCENT) }
                         )
                     }
                 }
@@ -13654,22 +13072,22 @@ internal fun HeroVlcVideoPlayerScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Subtitle Size: ${vlcEngine.subtitleSizePercent}%",
+                        text = "Subtitle Size: ${engine.subtitleSizePercent}%",
                         fontSize = 12.5.sp,
                         color = Color.White.copy(alpha = 0.85f)
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         PlayerChipButton(
                             text = "-20%",
-                            onClick = { vlcEngine.adjustSubtitleSize(-SUBTITLE_SIZE_STEP_PERCENT) }
+                            onClick = { engine.adjustSubtitleSize(-SUBTITLE_SIZE_STEP_PERCENT) }
                         )
                         PlayerChipButton(
                             text = "Reset",
-                            onClick = { vlcEngine.resetSubtitleSize() }
+                            onClick = { engine.resetSubtitleSize() }
                         )
                         PlayerChipButton(
                             text = "+20%",
-                            onClick = { vlcEngine.adjustSubtitleSize(SUBTITLE_SIZE_STEP_PERCENT) }
+                            onClick = { engine.adjustSubtitleSize(SUBTITLE_SIZE_STEP_PERCENT) }
                         )
                     }
                 }

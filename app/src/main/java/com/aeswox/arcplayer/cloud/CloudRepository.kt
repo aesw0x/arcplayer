@@ -7,6 +7,7 @@ import android.system.Os
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.aeswox.arcplayer.stream.DeliveredRun
+import com.aeswox.arcplayer.stream.ReadableSpans
 import com.aeswox.arcplayer.stream.StreamWindow
 import com.aeswox.arcplayer.subtitle.SubtitleMatch
 import com.aeswox.arcplayer.ui.components.AppIntro
@@ -247,6 +248,7 @@ class CloudRepository(
      * follows every forward extension cancels it and aims it back into film already on the disk.
      */
     private val deliveredRuns = ConcurrentHashMap<Int, DeliveredRun>()
+    private val knownSpans = ConcurrentHashMap<Int, ReadableSpans>()
 
     @Volatile
     private var started = false
@@ -1201,6 +1203,7 @@ class CloudRepository(
         tryCall(TdApi.CancelDownloadFile(video.fileId, false))
         tryCall(TdApi.DeleteFile(video.fileId))
         deliveredRuns.remove(video.fileId)
+        knownSpans.remove(video.fileId)
         _progress.value = _progress.value - video.fileId
         return tryCall(TdApi.GetFile(video.fileId))
     }
@@ -1625,9 +1628,13 @@ class CloudRepository(
      * of the window it replaced.
      */
     private fun rememberDelivered(fileId: Int, facts: WindowFacts) {
+        val spanEnd = facts.downloadOffset + facts.downloadedPrefixSize
         val run = (deliveredRuns[fileId] ?: DeliveredRun.NONE)
-            .extendedBy(facts.downloadOffset, facts.downloadOffset + facts.downloadedPrefixSize)
+            .extendedBy(facts.downloadOffset, spanEnd)
         deliveredRuns[fileId] = run
+        knownSpans.compute(fileId) { _, existing ->
+            (existing ?: ReadableSpans.EMPTY).plus(facts.downloadOffset, spanEnd)
+        }
     }
 
     /**
@@ -1874,6 +1881,56 @@ class CloudRepository(
     suspend fun awaitBytesForSeek(video: CloudVideoItem, positionBytes: Long): Boolean =
         seeking { awaitSeekWindow(video, positionBytes) }
 
+    /**
+     * Returns how many non-sparse bytes are readable starting at [offset] on [video], polling TDLib
+     * and re-aiming the window if the reader stepped into an un-downloaded gap.
+     */
+    suspend fun awaitReadableBytes(
+        video: CloudVideoItem,
+        offset: Long,
+        timeoutMs: Long = 12_000L
+    ): Long {
+        if (DemoCatalog.isDemo(video)) return (video.sizeBytes - offset).coerceAtLeast(0L)
+        if (offset < 0L) return 0L
+        if (_progress.value[video.fileId]?.isComplete == true) {
+            return (video.sizeBytes - offset).coerceAtLeast(0L)
+        }
+        (knownSpans[video.fileId]?.readableFrom(offset) ?: 0L).takeIf { it > 0L }?.let { return it }
+
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var lastReaimAt = 0L
+        while (true) {
+            val facts = pollFacts(video.fileId)
+            if (facts != null) {
+                publishProgress(video.fileId, facts)
+                if (facts.isDownloadingCompleted) {
+                    return (facts.fileSizeBytes - offset).coerceAtLeast(0L)
+                }
+                if (facts.fileSizeBytes > 0L && offset >= facts.fileSizeBytes) {
+                    return 0L
+                }
+                val readable = knownSpans[video.fileId]?.readableFrom(offset) ?: 0L
+                if (readable > 0L) return readable
+
+                val now = SystemClock.elapsedRealtime()
+                if (seekDepth.get() == 0 && now - lastReaimAt >= 2_000L && StreamWindow.shouldReaim(
+                        position = offset,
+                        windowStart = facts.downloadOffset,
+                        windowLength = facts.downloadedPrefixSize,
+                        active = facts.isDownloadingActive,
+                        completed = facts.isDownloadingCompleted,
+                        alreadyDelivered = deliveredRuns[video.fileId] ?: DeliveredRun.NONE
+                    )
+                ) {
+                    lastReaimAt = now
+                    advanceWindow(video, offset)
+                }
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) return 0L
+            delay(POLL_INTERVAL_MS)
+        }
+    }
+
     private suspend fun awaitSeekWindow(video: CloudVideoItem, positionBytes: Long): Boolean {
         // Film that has already landed is not a download to wait for. Asking for it again would break
         // off the window that is carrying the part which has not, which is what a resume onto a half
@@ -2051,6 +2108,7 @@ class CloudRepository(
         tryCall(TdApi.CancelDownloadFile(fileId, false))
         val deleted = tryCall(TdApi.DeleteFile(fileId)) != null
         deliveredRuns.remove(fileId)
+        knownSpans.remove(fileId)
         cueTables.remove(fileId)
         inUse.remove(fileId)
         _progress.value = _progress.value - fileId
@@ -2506,6 +2564,7 @@ class CloudRepository(
         } else {
             val released = tryCall(TdApi.DeleteFile(fileId)) != null
             deliveredRuns.remove(fileId)
+            knownSpans.remove(fileId)
             cueTables.remove(fileId)
             Log.i(
                 TAG,
