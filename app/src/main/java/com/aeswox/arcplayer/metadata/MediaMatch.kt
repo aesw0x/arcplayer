@@ -20,7 +20,9 @@ data class MediaMatch(
      */
     val providerId: Int? = null,
     /** Whether [providerId] names a show rather than a film, because the two endpoints differ. */
-    val isSeries: Boolean = false
+    val isSeries: Boolean = false,
+    /** When [source] is another catalogue (e.g. TVDB), any linked TMDB id for TheIntroDB timings. */
+    val tmdbId: Int? = null
 )
 
 /**
@@ -46,6 +48,7 @@ data class MediaCard(
     /** Carried from [MediaMatch] so the info page can ask for one title's details directly. */
     val providerId: Int? = null,
     val isSeries: Boolean = false,
+    val tmdbId: Int? = null,
     /**
      * Which version of the matching rules wrote this answer.
      *
@@ -56,6 +59,10 @@ data class MediaCard(
      */
     val rules: Int = RULES
 ) {
+    /** The TMDB id for this title whether matched directly via TMDB or bridged from TVDB. */
+    val effectiveTmdbId: Int?
+        get() = if (source == "tmdb") providerId else tmdbId
+
     companion object {
         const val NONE = "none"
 
@@ -113,9 +120,10 @@ interface MediaSource {
  */
 object MediaSources {
 
-    fun chain(apiKey: String): List<MediaSource> {
+    fun chain(apiKey: String, tvdbApiKey: String = ""): List<MediaSource> {
         val tmdb = if (apiKey.isBlank()) null else TmdbSource(apiKey)
-        return listOfNotNull(tmdb, AniListSource(), ImdbSource(tmdb), WikipediaSource())
+        val tvdb = if (tvdbApiKey.isBlank()) null else TvdbSource(tvdbApiKey)
+        return listOfNotNull(tmdb, tvdb, AniListSource(), ImdbSource(tmdb, tvdb), WikipediaSource())
     }
 
     /**
@@ -130,11 +138,11 @@ object MediaSources {
      * poster is fair-use and its API leaves those out — so a chain whose first three sources never
      * replied can still come back with a name, a grey box, and nothing left to try.
      */
-    fun lookup(guess: MediaGuess, apiKey: String): MediaOutcome {
+    fun lookup(guess: MediaGuess, apiKey: String, tvdbApiKey: String = ""): MediaOutcome {
         if (guess is MediaGuess.Unnamed) return MediaOutcome.NoMatch
         var unreachable = false
         var nameOnly: MediaMatch? = null
-        for (source in chain(apiKey)) {
+        for (source in chain(apiKey, tvdbApiKey)) {
             val outcome = runCatching { source.lookup(guess) }.getOrDefault(MediaOutcome.Unreachable)
             when {
                 outcome is MediaOutcome.Found && !outcome.match.posterUrl.isNullOrBlank() -> return outcome

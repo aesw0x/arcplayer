@@ -134,6 +134,28 @@ object DownloadLedger {
         entries.filterValues { it.isComplete }.keys
 
     /**
+     * Whether a title can be watched start-to-finish with no signal.
+     *
+     * A normal movie or series needs at least one saved copy in every slot of [copySlots].
+     * A split-part movie (which may also sit beside full single-file copies on the same card)
+     * is offline once EITHER every split part is saved OR a full single-file copy is saved.
+     */
+    fun isTitleOffline(
+        hasSplitParts: Boolean,
+        copySlots: List<List<Long>>,
+        splitCopySlots: List<List<Long>>,
+        fullCopySlots: List<List<Long>>,
+        savedIds: Set<Long>,
+    ): Boolean {
+        if (!hasSplitParts) {
+            return copySlots.isNotEmpty() && copySlots.all { slot -> slot.any { it in savedIds } }
+        }
+        val allPartsOffline = splitCopySlots.isNotEmpty() && splitCopySlots.all { slot -> slot.any { it in savedIds } }
+        val anyFullCopyOffline = fullCopySlots.isNotEmpty() && fullCopySlots.any { slot -> slot.any { it in savedIds } }
+        return allPartsOffline || anyFullCopyOffline
+    }
+
+    /**
      * Which catalog row holds which kept copy, in the device's own numbers.
      *
      * One film is known by two ids the moment it is kept: the shelf calls it by the negative [CloudIds]

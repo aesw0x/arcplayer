@@ -144,9 +144,11 @@ class RangeInputStream(
     private val source: ByteSource,
     private val start: Long,
     private val endExclusive: Long,
+    private val onProgress: (() -> Unit)? = null,
 ) : InputStream() {
 
     private var position = start
+    private var lastProgressAtMs = 0L
 
     override fun read(): Int {
         val single = ByteArray(1)
@@ -160,11 +162,22 @@ class RangeInputStream(
         val read = source.readAt(position, buffer, off, want)
         if (read <= 0) return -1
         position += read
+        onProgress?.let { notify ->
+            val now = System.currentTimeMillis()
+            if (now - lastProgressAtMs >= PROGRESS_HEARTBEAT_MS) {
+                lastProgressAtMs = now
+                notify()
+            }
+        }
         return read
     }
 
     override fun close() {
         source.close()
+    }
+
+    private companion object {
+        const val PROGRESS_HEARTBEAT_MS = 30_000L
     }
 }
 

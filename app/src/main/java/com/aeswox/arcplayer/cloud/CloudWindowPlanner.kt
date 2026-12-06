@@ -200,4 +200,15 @@ object CloudWindowPlanner {
         if (limit <= 0L) return WindowCommand.None
         return WindowCommand.Fetch(offset, limit)
     }
+
+    /**
+     * Whether a timed-out head wait should drop Telegram's local file record before retrying.
+     *
+     * Dropping an actively connecting transfer kills a DC reconnect right as bytes are about to
+     * land; only a dead or falsely-complete record benefits from `CancelDownloadFile` + `DeleteFile`.
+     */
+    fun shouldDropRecordAfterHeadTimeout(
+        isDownloadingActive: Boolean,
+        isDownloadingCompleted: Boolean,
+    ): Boolean = !isDownloadingActive || isDownloadingCompleted
 }

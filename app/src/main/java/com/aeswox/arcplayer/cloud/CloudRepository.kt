@@ -867,6 +867,23 @@ class CloudRepository(
         }.onFailure { Log.w(TAG, "manifest chat=$chatId could not be written", it) }
     }
 
+    private suspend fun ensureAuthorizedReady(timeoutMs: Long = ROUND_TRIP_TIMEOUT_MS): Boolean {
+        if (_authState.value.stage == CloudAuthStage.AUTHORIZED) return true
+        bridge.start()
+        val settled = withTimeoutOrNull(timeoutMs) {
+            _authState.first {
+                it.stage == CloudAuthStage.AUTHORIZED ||
+                    it.stage == CloudAuthStage.MISSING_CREDENTIALS ||
+                    it.stage == CloudAuthStage.WAITING_FOR_PHONE_NUMBER ||
+                    it.stage == CloudAuthStage.WAITING_FOR_CODE ||
+                    it.stage == CloudAuthStage.WAITING_FOR_PASSWORD ||
+                    it.stage == CloudAuthStage.CLOSED ||
+                    it.stage == CloudAuthStage.FAILED
+            }
+        }
+        return settled?.stage == CloudAuthStage.AUTHORIZED
+    }
+
     /**
      * The same file as the open session's Telegram describes it.
      *
@@ -878,10 +895,13 @@ class CloudRepository(
      * Any failure here returns the item unchanged rather than nothing: a link too busy to answer is not
      * evidence the retired id is wrong, and the number from last launch is the only one there is.
      */
-    suspend fun resolveLive(video: CloudVideoItem): CloudVideoItem {
-        if (DemoCatalog.isDemo(video) || !video.isFromManifest) return video
-        val message = withTimeoutOrNull(ROUND_TRIP_TIMEOUT_MS) {
-            runCatching { bridge.call(TdApi.GetMessage(video.chatId, video.messageId)) }.getOrNull()
+    suspend fun resolveLive(video: CloudVideoItem, force: Boolean = false): CloudVideoItem {
+        if (DemoCatalog.isDemo(video) || (!force && !video.isFromManifest)) return video
+        if (!ensureAuthorizedReady()) return video
+        val message = tryCall(TdApi.GetMessage(video.chatId, video.messageId)) ?: run {
+            // TDLib can reject GetMessage until the chat has been opened/loaded in the current session.
+            tryCall(TdApi.GetChat(video.chatId))
+            tryCall(TdApi.GetMessage(video.chatId, video.messageId))
         } ?: return video
         val found = HashMap<Long, ByteArray>()
         val fresh = toCloudVideo(video.chatId, message, found) ?: return video
@@ -892,7 +912,10 @@ class CloudRepository(
     /** A fresh file id for a new TV session; a stale integer must never start a different file. */
     private suspend fun resolveLiveForTelevision(video: CloudVideoItem): CloudVideoItem? {
         if (!video.isFromManifest) return video
-        val message = tryCall(TdApi.GetMessage(video.chatId, video.messageId)) ?: return null
+        val message = tryCall(TdApi.GetMessage(video.chatId, video.messageId)) ?: run {
+            tryCall(TdApi.GetChat(video.chatId))
+            tryCall(TdApi.GetMessage(video.chatId, video.messageId))
+        } ?: return null
         val found = HashMap<Long, ByteArray>()
         val fresh = toCloudVideo(video.chatId, message, found) ?: return null
         if (fresh.stableId != video.stableId) return null
@@ -1007,7 +1030,7 @@ class CloudRepository(
     /** Whether a Telegram "file" is actually something the player can watch. */
     private fun TdApi.Document.isWatchable(): Boolean {
         val mime = mimeType?.lowercase()?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
-        if (mime != null) return mime.startsWith("video/")
+        if (mime != null) return mime.startsWith("video/") || mime == "application/x-matroska"
         val name = fileName?.lowercase().orEmpty()
         return VIDEO_FILE_EXTENSIONS.any { name.endsWith(it) }
     }
@@ -1135,58 +1158,102 @@ class CloudRepository(
         televisionOwned: Boolean,
     ): String? {
         if (DemoCatalog.isDemo(video)) return DemoCatalog.streamUrlFor(video)
-        // Claimed before anything is waited for. The sweep hands back the copies no watch of this
-        // session owns, and an open still waiting for its head is indistinguishable from one: the wait
-        // is up to twelve seconds and the sweep walks the whole shelf inside that, deleting as it goes.
-        synchronized(televisionLock) {
-            if (televisionOpen && !televisionOwned) return null
-            inUse[video.fileId] = OPENING
-        }
-        val record = bridge.call(TdApi.GetFile(video.fileId))
-        // Telegram's own size outlives its local record, so read it here and not after a possible drop.
-        // A record that does not know the size is not a licence to hand over an empty file: the shelf
-        // was told it by the message the film arrived in, and that answer does not go stale.
-        val size = (record?.size ?: 0L).takeIf { it > 0L } ?: video.sizeBytes
-        var file = record
-        if (!headCouldBeRead(file, video.sizeBytes)) file = dropRecord(video)
-        if (existingPath(file) == null) fetchHead(video)
-        var path = awaitUsablePath(video.fileId, size)
-        if (path == null) {
-            // Nothing landed while the window was aimed at the head, which is how a record that
-            // believes a long-dead "complete" flag answers: it has nothing left to fetch. Forgetting it
-            // and aiming again is the one way back, and it is tried once rather than turned into a loop.
-            Log.w(TAG, "no head for file ${video.fileId}, asking Telegram to forget the record")
-            dropRecord(video)
-            fetchHead(video)
-            path = awaitUsablePath(video.fileId, size)
-        }
-        val usable = path ?: run {
-            inUse.remove(video.fileId)
-            // A failed open is still a watch that put the file down. The head wait above may well have
-            // raised this film's keep to picture priority on its way to timing out, and nothing else
-            // would ever hand that place back.
-            demoteToKeepPriority(video)
+        if (!ensureAuthorizedReady()) {
+            Log.w(TAG, "open file=${video.fileId} aborted: TDLib stage=${_authState.value.stage}")
             return null
         }
-        inUse[video.fileId] = usable
-        Log.i(
-            TAG,
-            "open file=${video.fileId} handed over with ${allocatedBytes(usable)} of $size bytes on disk, " +
-                "record complete=${record?.local?.isDownloadingCompleted} active=${record?.local?.isDownloadingActive}"
-        )
-        // The player measures the file once, when it opens, and a half fetched file is only as long
-        // as the furthest byte Telegram has written. Without this, every later part of the film sits
-        // "past the end" as far as the player is concerned and a seek into it never comes back. The
-        // holes stay sparse, so the disk only ever holds what has actually arrived.
-        if (size > 0L) {
-            runCatching { RandomAccessFile(usable, "rw").use { it.setLength(size) } }
-                .onFailure { Log.w(TAG, "could not stretch $usable to $size", it) }
+        // Claimed before anything is waited for. The sweep hands back the copies no watch of this
+        // session owns, and an open still waiting for its head is indistinguishable from one: the wait
+        // is up to twenty seconds and the sweep walks the whole shelf inside that, deleting as it goes.
+        var activeVideo = video
+        synchronized(televisionLock) {
+            if (televisionOpen && !televisionOwned) return null
+            inUse[activeVideo.fileId] = OPENING
         }
-        if (prepareIndex) prepareIndexForOpen(video, usable)
-        return usable
+        var handedOver = false
+        try {
+            suspend fun refreshActiveVideo(): Boolean {
+                val refreshed = resolveLive(activeVideo, force = true)
+                if (refreshed.fileId == activeVideo.fileId) return false
+                synchronized(televisionLock) {
+                    inUse.remove(activeVideo.fileId)
+                    inUse[refreshed.fileId] = OPENING
+                }
+                activeVideo = refreshed
+                return true
+            }
+
+            var record = tryCall(TdApi.GetFile(activeVideo.fileId))
+            if (record == null && refreshActiveVideo()) {
+                record = tryCall(TdApi.GetFile(activeVideo.fileId))
+            }
+            // Telegram's own size outlives its local record, so read it here and not after a possible drop.
+            // A record that does not know the size is not a licence to hand over an empty file: the shelf
+            // was told it by the message the film arrived in, and that answer does not go stale.
+            val size = (record?.size ?: 0L).takeIf { it > 0L } ?: activeVideo.sizeBytes
+            var file = record
+            if (!headCouldBeRead(file, activeVideo.sizeBytes)) file = dropRecord(activeVideo)
+            if (existingPath(file) == null) {
+                if (!fetchHead(activeVideo) && refreshActiveVideo()) {
+                    fetchHead(activeVideo)
+                }
+            }
+            var path = awaitUsablePath(activeVideo.fileId, size)
+            if (path == null) {
+                val afterWait = tryCall(TdApi.GetFile(activeVideo.fileId))
+                val shouldDrop = CloudWindowPlanner.shouldDropRecordAfterHeadTimeout(
+                    isDownloadingActive = afterWait?.local?.isDownloadingActive == true,
+                    isDownloadingCompleted = afterWait?.local?.isDownloadingCompleted == true,
+                )
+                if (!shouldDrop) {
+                    Log.i(
+                        TAG,
+                        "head still arriving for file ${activeVideo.fileId} " +
+                            "(prefix=${afterWait?.local?.downloadedPrefixSize}), extending wait"
+                    )
+                    path = awaitUsablePath(activeVideo.fileId, size)
+                }
+                if (path == null) {
+                    // Nothing landed while the window was aimed at the head, which is how a record that
+                    // believes a long-dead "complete" flag answers: it has nothing left to fetch. Forgetting it
+                    // and aiming again is the one way back, and it is tried once rather than turned into a loop.
+                    Log.w(TAG, "no head for file ${activeVideo.fileId}, asking Telegram to forget the record")
+                    dropRecord(activeVideo)
+                    refreshActiveVideo()
+                    fetchHead(activeVideo)
+                    path = awaitUsablePath(activeVideo.fileId, size)
+                }
+            }
+            val usable = path ?: return null
+            inUse[activeVideo.fileId] = usable
+            handedOver = true
+            Log.i(
+                TAG,
+                "open file=${activeVideo.fileId} handed over with ${allocatedBytes(usable)} of $size bytes on disk, " +
+                    "record complete=${record?.local?.isDownloadingCompleted} active=${record?.local?.isDownloadingActive}"
+            )
+            // The player measures the file once, when it opens, and a half fetched file is only as long
+            // as the furthest byte Telegram has written. Without this, every later part of the film sits
+            // "past the end" as far as the player is concerned and a seek into it never comes back. The
+            // holes stay sparse, so the disk only ever holds what has actually arrived.
+            if (size > 0L) {
+                runCatching { RandomAccessFile(usable, "rw").use { it.setLength(size) } }
+                    .onFailure { Log.w(TAG, "could not stretch $usable to $size", it) }
+            }
+            if (prepareIndex) prepareIndexForOpen(activeVideo, usable)
+            return usable
+        } finally {
+            if (!handedOver) {
+                inUse.remove(activeVideo.fileId)
+                // A failed open is still a watch that put the file down. The head wait above may well have
+                // raised this film's keep to picture priority on its way to timing out, and nothing else
+                // would ever hand that place back.
+                demoteToKeepPriority(activeVideo)
+            }
+        }
     }
 
-    private suspend fun fetchHead(video: CloudVideoItem) {
+    private suspend fun fetchHead(video: CloudVideoItem): Boolean {
         // A ranged request is the one thing that can interrupt a download of the whole file, and a head
         // request for 64 MB spent beside a film that is already arriving from byte zero is a worse trade
         // than waiting for the fetch that is running.
@@ -1194,11 +1261,11 @@ class CloudRepository(
             // The film a viewer is waiting on is now arriving by the keep's queue, so it is asked up to
             // the level the picture is worth — see [raiseToWatchPriority].
             raiseToWatchPriority(video)
-            return
+            return true
         }
-        bridge.call(
+        return tryCall(
             TdApi.DownloadFile(video.fileId, PRIORITY, 0L, CloudWindowPlanner.DEFAULT_WINDOW_BYTES, false)
-        )
+        ) != null
     }
 
     /**
@@ -1339,7 +1406,7 @@ class CloudRepository(
         // identify no container, and a path handed over empty parks the player at 0 KB/s for good.
         val needBytes = if (fileSizeBytes > 0L) minOf(HEAD_READ_BYTES, fileSizeBytes) else HEAD_READ_BYTES
         while (true) {
-            val path = bridge.call(TdApi.GetFile(fileId))?.local?.path?.takeIf { it.isNotBlank() }
+            val path = tryCall(TdApi.GetFile(fileId))?.local?.path?.takeIf { it.isNotBlank() }
             // What the record *reports* about its bytes is not the question: a window re-aimed by a seek
             // counts some of them twice, and a record that outlived its file reports the whole film as
             // present. Allocation under the path is what a player can actually read — and even that is
@@ -1365,13 +1432,9 @@ class CloudRepository(
         }
 
         val fresh = runCatching {
-            // The TV service can be the process's first component. This is idempotent and runs on the
-            // HTTP worker, so a cold open cannot race a not-yet-created client or load TDLib on main.
-            bridge.start()
-            val ready = withTimeoutOrNull(ROUND_TRIP_TIMEOUT_MS) {
-                _authState.first { it.parametersAccepted }
-            } != null
-            if (ready) resolveLiveForTelevision(video) else null
+            // The TV service can be the process's first component. Wait for full AUTHORIZED state
+            // rather than parametersAccepted so GetMessage never races login completion.
+            if (ensureAuthorizedReady()) resolveLiveForTelevision(video) else null
         }.orCancelled().getOrNull() ?: return@withLock TvOpenResult.Unavailable
 
         synchronized(televisionLock) {
@@ -2202,9 +2265,14 @@ class CloudRepository(
             downloadDemo(video)
             return
         }
-        val fileId = video.fileId
+        if (!ensureAuthorizedReady()) {
+            Log.w(TAG, "download refused title=${video.title}: TDLib stage=${_authState.value.stage}")
+            return
+        }
+        val liveVideo = if (video.isFromManifest) resolveLive(video) else video
+        val fileId = liveVideo.fileId
         restoreLedger()
-        if (_downloads.value[video.stableId]?.isComplete == true) return
+        if (_downloads.value[liveVideo.stableId]?.isComplete == true) return
         // Held from the press rather than from the fetch, and the two are different moments: the permit
         // may be spent on another film for minutes, and a keep waiting its turn has no bytes arriving at
         // all. Only the running one gets [fullFetches], because that set is what tells the player its
@@ -2214,24 +2282,24 @@ class CloudRepository(
         // taken the moment the viewer asks, and a fetch interrupted halfway leaves a pending row that
         // nothing but this app can see and a launch sweep deletes, instead of a film in the gallery that
         // plays for two minutes and stops.
-        val handle = keptMedia.reserve(DownloadLedger.fileNameFor(video.title))
+        val handle = keptMedia.reserve(DownloadLedger.fileNameFor(liveVideo.title))
         if (handle == null) {
             keepRequests.remove(fileId)
-            Log.w(TAG, "download refused title=${video.title} file=$fileId, no folder to keep it in")
+            Log.w(TAG, "download refused title=${liveVideo.title} file=$fileId, no folder to keep it in")
             return
         }
         updateLedger { entries ->
-            entries + (video.stableId to DownloadEntry(
-                stableId = video.stableId,
-                chatId = video.chatId,
-                messageId = video.messageId,
+            entries + (liveVideo.stableId to DownloadEntry(
+                stableId = liveVideo.stableId,
+                chatId = liveVideo.chatId,
+                messageId = liveVideo.messageId,
                 fileId = fileId,
-                sizeBytes = video.sizeBytes,
+                sizeBytes = liveVideo.sizeBytes,
                 path = handle,
                 isComplete = false,
             ))
         }
-        _keepLine.value = KeepLine.ask(_keepLine.value, video.stableId)
+        _keepLine.value = KeepLine.ask(_keepLine.value, liveVideo.stableId)
         scope.launch {
             downloadSemaphore.withPermit {
                 // The one way a queued keep is cancelled: the press was taken back while this coroutine
@@ -2242,14 +2310,14 @@ class CloudRepository(
                 val answered = tryCall(TdApi.DownloadFile(fileId, KEEP_PRIORITY, 0L, 0L, false))
                 Log.i(
                     TAG,
-                    "download start title=${video.title} file=$fileId size=${video.sizeBytes} " +
+                    "download start title=${liveVideo.title} file=$fileId size=${liveVideo.sizeBytes} " +
                         "answered=${answered != null} into=$handle"
                 )
-                runCatching { pumpDownload(video) }
+                runCatching { pumpDownload(liveVideo) }
                     .orCancelled()
                     .onFailure { Log.w(TAG, "download pump file=$fileId", it) }
             }
-            _keepLine.value = KeepLine.release(_keepLine.value, video.stableId)
+            _keepLine.value = KeepLine.release(_keepLine.value, liveVideo.stableId)
         }
     }
 
@@ -3299,7 +3367,7 @@ class CloudRepository(
         const val TV_REQUEST_RETRY_MS = 1_000L
 
         /** How long to wait for the first bytes of a window before telling the user to come back. */
-        const val FIRST_WINDOW_TIMEOUT_MS = 12_000L
+        const val FIRST_WINDOW_TIMEOUT_MS = 20_000L
 
         /**
          * How long opening waits for the seek index. It is a fraction of a megabyte and the player is

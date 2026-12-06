@@ -132,8 +132,20 @@ object PosterCache {
     private fun download(url: String, into: File) {
         val bytes = HttpJson.getBytes(url) ?: return
         if (bytes.size < MIN_REAL_IMAGE_BYTES) return
-        into.parentFile?.mkdirs()
-        into.writeBytes(bytes)
+        val dir = into.parentFile ?: return
+        dir.mkdirs()
+        val tmp = File(dir, "${into.name}.${System.nanoTime()}.tmp")
+        try {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(into)) {
+                into.delete()
+                if (!tmp.renameTo(into)) {
+                    tmp.copyTo(into, overwrite = true)
+                }
+            }
+        } finally {
+            tmp.delete()
+        }
     }
 
     /** A redirect page or an error body is small; anything under this is not the artwork. */

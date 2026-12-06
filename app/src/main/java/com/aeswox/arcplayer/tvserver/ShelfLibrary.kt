@@ -168,10 +168,86 @@ data class ShelfCounts(
  */
 object ShelfLibrary {
 
-    /** Every film on the shelf, in the channel's own order. */
-    fun items(context: Context): List<TvShelfItem> {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private data class CachedShelfSnapshot(
+        val chatId: Long,
+        val manifestStamp: Long,
+        val ledgerStamp: Long,
+        val cachedAtMs: Long,
+        val items: List<TvShelfItem>,
+        val groups: List<TvShelfGroup>,
+    )
+
+    private const val CACHE_TTL_MS = 2_000L
+    private val cacheLock = Any()
+
+    @Volatile
+    private var cachedSnapshot: CachedShelfSnapshot? = null
+
+    fun invalidate() {
+        synchronized(cacheLock) {
+            cachedSnapshot = null
+        }
+    }
+
+    internal fun selectMoviePlaySlots(
+        splitSlots: List<List<Long>>,
+        fullSlots: List<List<Long>>,
+        defaultToSplit: Boolean,
+        savedIds: Set<Long>,
+    ): List<List<Long>> {
+        val fullSaved = fullSlots.any { slot -> slot.any { it in savedIds } }
+        val splitFirstSaved = splitSlots.firstOrNull().orEmpty().any { it in savedIds }
+        val anySplitSaved = splitSlots.any { slot -> slot.any { it in savedIds } }
+        return when {
+            fullSaved && !splitFirstSaved -> fullSlots
+            anySplitSaved && !fullSaved -> splitSlots
+            defaultToSplit -> splitSlots
+            else -> fullSlots
+        }
+    }
+
+    private fun snapshot(context: Context): CachedShelfSnapshot {
+        val app = context.applicationContext
+        val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val chatId = prefs.getLong(KEY_CHAT_ID, 0L)
+        val manifestStamp = CloudSession.manifestFile(app).lastModified()
+        val ledgerStamp = CloudSession.ledgerFile(app).lastModified()
+        val now = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            val current = cachedSnapshot
+            if (current != null &&
+                now - current.cachedAtMs < CACHE_TTL_MS &&
+                current.chatId == chatId &&
+                current.manifestStamp == manifestStamp &&
+                current.ledgerStamp == ledgerStamp
+            ) {
+                return current
+            }
+        }
+        val items = computeItems(app, prefs, chatId)
+        val groups = computeGroups(app, prefs, items)
+        val fresh = CachedShelfSnapshot(
+            chatId = chatId,
+            manifestStamp = manifestStamp,
+            ledgerStamp = ledgerStamp,
+            cachedAtMs = System.currentTimeMillis(),
+            items = items,
+            groups = groups,
+        )
+        synchronized(cacheLock) {
+            cachedSnapshot = fresh
+        }
+        return fresh
+    }
+
+    /** Every film on the shelf, in the channel's own order. */
+    fun items(context: Context): List<TvShelfItem> = snapshot(context).items
+
+    private fun computeItems(
+        context: Context,
+        prefs: android.content.SharedPreferences,
+        chatId: Long,
+    ): List<TvShelfItem> {
         if (chatId == 0L) return emptyList()
 
         val manifest = read(CloudSession.manifestFile(context))
@@ -206,10 +282,11 @@ object ShelfLibrary {
                 ?.path
 
             val card = cards.optJSONObject(video.stableId.toString())
+            val source = card?.optString("source")?.ifBlank { "tmdb" } ?: "tmdb"
             val providerId = card?.optInt("providerId")?.takeIf { it > 0 }
             val isSeries = card?.optBoolean("isSeries") ?: false
             val detail = providerId?.let { id ->
-                details.optJSONObject(titleDetailKey(id, isSeries))?.let(TitleDetail::fromJson)
+                details.optJSONObject(titleDetailKey(id, isSeries, source))?.let(TitleDetail::fromJson)
             }
             val guess = MediaNameParser.parse(video.title)
             val episodeGuess = guess as? MediaGuess.Episode
@@ -222,8 +299,9 @@ object ShelfLibrary {
             val audio = AudioTag.of(video.title)
             val showCard = episodeGuess
                 ?.series?.trim()?.lowercase(Locale.ROOT)?.let(showCards::get)
+            val showSource = showCard?.optString("source")?.ifBlank { "tmdb" } ?: "tmdb"
             val showDetail = showCard?.optInt("providerId")?.takeIf { it > 0 }?.let { id ->
-                details.optJSONObject(titleDetailKey(id, true))?.let(TitleDetail::fromJson)
+                details.optJSONObject(titleDetailKey(id, true, showSource))?.let(TitleDetail::fromJson)
             }
             val posterSource = card?.optString("poster")?.takeIf { it.isNotBlank() }
                 ?: showCard?.optString("poster")?.takeIf { it.isNotBlank() }
@@ -235,8 +313,10 @@ object ShelfLibrary {
             } else {
                 ((detail ?: showDetail)?.runtimeMinutes ?: 0) * 60_000L
             }
+            val timingTmdbId = (if (source == "tmdb") providerId else card?.optInt("tmdbId")?.takeIf { it > 0 } ?: detail?.tmdbId)
+                ?: (if (showSource == "tmdb") showCard?.optInt("providerId")?.takeIf { it > 0 } else showCard?.optInt("tmdbId")?.takeIf { it > 0 } ?: showDetail?.tmdbId)
             val timingRequest = timingRequestFor(
-                providerId ?: showCard?.optInt("providerId")?.takeIf { it > 0 },
+                timingTmdbId,
                 guess,
                 (detail ?: showDetail)?.seasons.orEmpty(),
             )
@@ -286,8 +366,13 @@ object ShelfLibrary {
      * television resumes the episode the viewer is actually inside rather than the lowest number the
      * channel still owes.
      */
-    fun groups(context: Context): List<TvShelfGroup> {
-        val files = items(context)
+    fun groups(context: Context): List<TvShelfGroup> = snapshot(context).groups
+
+    private fun computeGroups(
+        context: Context,
+        prefs: android.content.SharedPreferences,
+        files: List<TvShelfItem>,
+    ): List<TvShelfGroup> {
         if (files.isEmpty()) return emptyList()
 
         val byId = files.associateBy { it.stableId }
@@ -295,13 +380,19 @@ object ShelfLibrary {
         val resumes = files.associate { it.stableId to it.resumeMs }
         val lastPlayed = files.associate { it.stableId to it.watchedAtMs }
         val savedIds = files.filter { it.keptHandle != null }.map { it.stableId }.toSet()
-        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val finishedMs = numberMap(prefs.getString(KEY_FINISHED, "{}"))
 
         return TitleGroups.group(
             files.map { TitleCandidate(it.stableId, it.fileName, it.sizeBytes, it.height, it.keptHandle != null) }
         ).mapNotNull { work ->
-            val parts = work.parts.mapNotNull { byId[it.id] }
+            val parts = work.parts.mapNotNull { part ->
+                val item = byId[part.id] ?: return@mapNotNull null
+                if (work.kind == TitleKind.MOVIE && part.episode != null) {
+                    item.copy(episode = part.episode)
+                } else {
+                    item
+                }
+            }
             if (parts.isEmpty()) return@mapNotNull null
 
             // One slot per part, its copies best first, the slots in watch order — the shape PlayOrder reads.
@@ -309,9 +400,53 @@ object ShelfLibrary {
                 .groupBy { (it.season ?: 0) to (it.episode ?: 0) }
                 .values
                 .map { part -> part.map { it.id } }
-            val positionByCopy = PlayOrder.positionByCopy(slots, resumes)
-            val play = PlayOrder.nextCopy(slots, positionByCopy, lengths, lastPlayed, savedIds)
-            val underway = PlayOrder.progress(slots, positionByCopy, lengths, lastPlayed, savedIds)
+            val splitParts = if (work.kind == TitleKind.MOVIE) work.parts.filter { it.episode != null } else emptyList()
+            val fullParts = if (splitParts.isNotEmpty()) work.parts.filter { it.episode == null } else emptyList()
+            val play: PlayOrder.Play?
+            val underway: PlayOrder.Progress?
+            val effectivePartCount: Int
+            if (splitParts.isNotEmpty() && fullParts.isNotEmpty()) {
+                val splitSlots = splitParts
+                    .groupBy { it.episode!! }
+                    .toSortedMap()
+                    .values
+                    .map { part -> part.map { it.id } }
+                val fullSlots = listOf(fullParts.map { it.id })
+                val splitPos = PlayOrder.positionByCopy(splitSlots, resumes)
+                val fullPos = PlayOrder.positionByCopy(fullSlots, resumes)
+                val splitUnderway = PlayOrder.progress(splitSlots, splitPos, lengths, lastPlayed, savedIds)
+                val fullUnderway = PlayOrder.progress(fullSlots, fullPos, lengths, lastPlayed, savedIds)
+                if (splitUnderway != null && fullUnderway != null) {
+                    val useSplit = (lastPlayed[splitUnderway.partId] ?: 0L) >= (lastPlayed[fullUnderway.partId] ?: 0L)
+                    underway = if (useSplit) splitUnderway else fullUnderway
+                    play = PlayOrder.Play(underway.partId, underway.resumeMs)
+                    effectivePartCount = if (useSplit) splitSlots.size else 1
+                } else if (splitUnderway != null) {
+                    underway = splitUnderway
+                    play = PlayOrder.Play(splitUnderway.partId, splitUnderway.resumeMs)
+                    effectivePartCount = splitSlots.size
+                } else if (fullUnderway != null) {
+                    underway = fullUnderway
+                    play = PlayOrder.Play(fullUnderway.partId, fullUnderway.resumeMs)
+                    effectivePartCount = 1
+                } else {
+                    underway = null
+                    val chosenSlots = selectMoviePlaySlots(
+                        splitSlots = splitSlots,
+                        fullSlots = fullSlots,
+                        defaultToSplit = work.parts.firstOrNull()?.episode != null,
+                        savedIds = savedIds,
+                    )
+                    val chosenPos = PlayOrder.positionByCopy(chosenSlots, resumes)
+                    play = PlayOrder.nextCopy(chosenSlots, chosenPos, lengths, lastPlayed, savedIds)
+                    effectivePartCount = if (chosenSlots === splitSlots) splitSlots.size else 1
+                }
+            } else {
+                val positionByCopy = PlayOrder.positionByCopy(slots, resumes)
+                play = PlayOrder.nextCopy(slots, positionByCopy, lengths, lastPlayed, savedIds)
+                underway = PlayOrder.progress(slots, positionByCopy, lengths, lastPlayed, savedIds)
+                effectivePartCount = slots.size
+            }
             val episodes = if (work.kind == TitleKind.SERIES) {
                 // Normalize browsing slots separately so the existing work-level play choice stays unchanged.
                 val episodeSlots = work.parts
@@ -358,7 +493,7 @@ object ShelfLibrary {
                 resumeMs = underway?.resumeMs ?: 0L,
                 resumeLengthMs = underway?.lengthMs ?: 0L,
                 watchedAtMs = parts.maxOfOrNull { it.watchedAtMs } ?: 0L,
-                partCount = slots.size,
+                partCount = effectivePartCount,
                 seasonCount = work.seasons.size,
                 posterItem = parts.firstOrNull { it.posterSource != null },
                 backdropItem = parts.firstOrNull { it.backdropSource != null },

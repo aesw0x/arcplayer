@@ -198,4 +198,49 @@ class DownloadLedgerTest {
 
         assertEquals(emptyMap<Long, Long>(), DownloadLedger.keptRows(entries))
     }
+
+    @Test
+    fun normalMovieAndSeriesOfflineRulesRemainSlotComplete() {
+        val movieSlots = listOf(listOf(-1L, -2L))
+        assertFalse(DownloadLedger.isTitleOffline(false, movieSlots, emptyList(), emptyList(), emptySet()))
+        assertTrue(DownloadLedger.isTitleOffline(false, movieSlots, emptyList(), emptyList(), setOf(-2L)))
+
+        val seriesSlots = listOf(listOf(-10L), listOf(-11L, -12L))
+        assertFalse(DownloadLedger.isTitleOffline(false, seriesSlots, emptyList(), emptyList(), setOf(-10L)))
+        assertTrue(DownloadLedger.isTitleOffline(false, seriesSlots, emptyList(), emptyList(), setOf(-10L, -12L)))
+    }
+
+    @Test
+    fun splitMovieRequiresAllPartsOrAFullSingleFileCopyToBeOffline() {
+        val splitSlots = (1..7).map { listOf(-it.toLong()) }
+        val fullSlots = listOf(listOf(-100L, -101L))
+        val combinedSlots = splitSlots + fullSlots
+
+        // Split-only card
+        assertFalse(DownloadLedger.isTitleOffline(true, splitSlots, splitSlots, emptyList(), emptySet()))
+        assertFalse(DownloadLedger.isTitleOffline(true, splitSlots, splitSlots, emptyList(), setOf(-1L, -2L, -3L)))
+        assertTrue(
+            DownloadLedger.isTitleOffline(
+                true,
+                splitSlots,
+                splitSlots,
+                emptyList(),
+                (-7L..-1L).toSet(),
+            )
+        )
+
+        // Mixed card: 7 split parts alongside 1080p (-100L) and 720p (-101L) full copies
+        assertFalse(DownloadLedger.isTitleOffline(true, combinedSlots, splitSlots, fullSlots, setOf(-1L, -2L, -3L)))
+        assertTrue(
+            DownloadLedger.isTitleOffline(
+                true,
+                combinedSlots,
+                splitSlots,
+                fullSlots,
+                (-7L..-1L).toSet(),
+            )
+        )
+        assertTrue(DownloadLedger.isTitleOffline(true, combinedSlots, splitSlots, fullSlots, setOf(-100L)))
+        assertTrue(DownloadLedger.isTitleOffline(true, combinedSlots, splitSlots, fullSlots, setOf(-101L)))
+    }
 }

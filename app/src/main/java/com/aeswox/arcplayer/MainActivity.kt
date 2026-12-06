@@ -22,6 +22,9 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Shader
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -326,6 +329,7 @@ import com.aeswox.arcplayer.cloud.SHELF_CHANNEL_TITLE
 import com.aeswox.arcplayer.cloud.formatCloudBytes
 import com.aeswox.arcplayer.metadata.AbsoluteSeasons
 import com.aeswox.arcplayer.metadata.CastMember
+import com.aeswox.arcplayer.metadata.CatalogueApi
 import com.aeswox.arcplayer.metadata.EpisodeDetail
 import com.aeswox.arcplayer.metadata.LookupRequest
 import com.aeswox.arcplayer.metadata.MediaCard
@@ -340,9 +344,6 @@ import com.aeswox.arcplayer.metadata.PlayOrder
 import com.aeswox.arcplayer.metadata.ReleaseInfo
 import com.aeswox.arcplayer.metadata.ShelfSearch
 import com.aeswox.arcplayer.metadata.SkipTimingLibrary
-import com.aeswox.arcplayer.metadata.TmdbDetails
-import com.aeswox.arcplayer.metadata.TmdbPeople
-import com.aeswox.arcplayer.metadata.TmdbSearch
 import com.aeswox.arcplayer.metadata.TmdbSearchResult
 import com.aeswox.arcplayer.metadata.TimingRequest
 import com.aeswox.arcplayer.metadata.episodeLabel
@@ -354,6 +355,7 @@ import com.aeswox.arcplayer.metadata.TitleKind
 import com.aeswox.arcplayer.metadata.formatRuntime
 import com.aeswox.arcplayer.metadata.nullIfBlank
 import com.aeswox.arcplayer.metadata.toJson
+import com.aeswox.arcplayer.metadata.personDetailKey
 import com.aeswox.arcplayer.metadata.timingRequestFor
 import com.aeswox.arcplayer.metadata.toTimingAnswer
 import com.aeswox.arcplayer.metadata.titleDetailKey
@@ -375,6 +377,7 @@ import com.aeswox.arcplayer.tvserver.TvAddress
 import com.aeswox.arcplayer.tvserver.TvPairing
 import com.aeswox.arcplayer.tvserver.TvServerConfigStore
 import com.aeswox.arcplayer.tvserver.TvServerService
+import com.aeswox.arcplayer.tvserver.TvServerState
 import dev.chrisbanes.haze.HazeState
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -472,6 +475,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        TvServerService.ensureRunningIfEnabled(this)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -616,7 +624,7 @@ class ArcPreferencesStore(context: Context) {
      * The same actor sits in the cast of several shelf titles, and every one of those headshots opens
      * the same page; keying by person is what makes the second tap free.
      */
-    val personDetails = mutableStateMapOf<Int, PersonDetail>()
+    val personDetails = mutableStateMapOf<String, PersonDetail>()
 
     /**
      * One season's episodes, keyed the same way as [titleDetails].
@@ -640,11 +648,16 @@ class ArcPreferencesStore(context: Context) {
      */
     val episodeTimings = mutableStateMapOf<String, TimingAnswer>()
 
-    fun episodesOf(showId: Int?, season: Int): List<EpisodeDetail>? =
-        showId?.let { seasonEpisodes[titleDetailKey(it, true) + "/$season"] }
+    fun episodesOf(showId: Int?, season: Int, source: String = "tmdb"): List<EpisodeDetail>? =
+        showId?.let { seasonEpisodes[titleDetailKey(it, true, source) + "/$season"] }
 
-    fun rememberEpisodesOf(showId: Int, season: Int, episodes: List<EpisodeDetail>) {
-        seasonEpisodes[titleDetailKey(showId, true) + "/$season"] = episodes
+    fun rememberEpisodesOf(
+        showId: Int,
+        season: Int,
+        episodes: List<EpisodeDetail>,
+        source: String = "tmdb"
+    ) {
+        seasonEpisodes[titleDetailKey(showId, true, source) + "/$season"] = episodes
     }
 
     var sortOrder by mutableStateOf(VideoSortOrder.DATE_DESC)
@@ -855,6 +868,7 @@ class ArcPreferencesStore(context: Context) {
                         logoKnown = card.optBoolean("logoKnown"),
                         providerId = card.optInt("providerId").takeIf { it > 0 },
                         isSeries = card.optBoolean("isSeries"),
+                        tmdbId = card.optInt("tmdbId").takeIf { it > 0 },
                         // Absent on every card written before the stamp existed, which reads as 0 and
                         // so counts as an answer owed a second look.
                         rules = card.optInt("rules")
@@ -871,7 +885,7 @@ class ArcPreferencesStore(context: Context) {
             val personJson = JSONObject(prefs.getString("person_details", "{}") ?: "{}")
             personJson.keys().forEach { key ->
                 val obj = personJson.optJSONObject(key) ?: return@forEach
-                PersonDetail.fromJson(obj)?.let { personDetails[it.id] = it }
+                PersonDetail.fromJson(obj)?.let { personDetails[personDetailKey(it.id, it.source)] = it }
             }
 
             val timingJson = JSONObject(prefs.getString("episode_timings", "{}") ?: "{}")
@@ -907,6 +921,7 @@ class ArcPreferencesStore(context: Context) {
                     .put("logoKnown", card.logoKnown)
                     .put("providerId", card.providerId ?: JSONObject.NULL)
                     .put("isSeries", card.isSeries)
+                    .put("tmdbId", card.tmdbId ?: JSONObject.NULL)
                     .put("rules", card.rules)
             )
         }
@@ -914,8 +929,8 @@ class ArcPreferencesStore(context: Context) {
     }
 
     /** The detail for one catalogue entry, or null when its info page has never been opened. */
-    fun titleDetail(providerId: Int?, isSeries: Boolean): TitleDetail? =
-        providerId?.let { titleDetails[titleDetailKey(it, isSeries)] }
+    fun titleDetail(providerId: Int?, isSeries: Boolean, source: String = "tmdb"): TitleDetail? =
+        providerId?.let { titleDetails[titleDetailKey(it, isSeries, source)] }
 
     /**
      * Remembers what the catalogue said about one title.
@@ -924,8 +939,14 @@ class ArcPreferencesStore(context: Context) {
      * tapped; `persist` is false there because thirty separate writes of the whole blob is thirty times
      * the disk work one batched write costs.
      */
-    fun rememberTitleDetail(providerId: Int, isSeries: Boolean, detail: TitleDetail, persist: Boolean = true) {
-        titleDetails[titleDetailKey(providerId, isSeries)] = detail
+    fun rememberTitleDetail(
+        providerId: Int,
+        isSeries: Boolean,
+        detail: TitleDetail,
+        persist: Boolean = true,
+        source: String = "tmdb"
+    ) {
+        titleDetails[titleDetailKey(providerId, isSeries, source)] = detail
         if (persist) persistTitleDetails()
     }
 
@@ -937,12 +958,13 @@ class ArcPreferencesStore(context: Context) {
     }
 
     /** The page for one cast member, or null when no headshot of theirs has been tapped yet. */
-    fun personDetail(personId: Int): PersonDetail? = personDetails[personId]
+    fun personDetail(personId: Int, source: String = "tmdb"): PersonDetail? =
+        personDetails[personDetailKey(personId, source)]
 
     fun rememberPersonDetail(detail: PersonDetail) {
-        personDetails[detail.id] = detail
+        personDetails[personDetailKey(detail.id, detail.source)] = detail
         val obj = JSONObject()
-        personDetails.forEach { (id, person) -> obj.put(id.toString(), person.toJson()) }
+        personDetails.forEach { (key, person) -> obj.put(key, person.toJson()) }
         prefs.edit().putString("person_details", obj.toString()).apply()
     }
 
@@ -2904,7 +2926,7 @@ fun ArcPlayerHomeScreen(onPlaybackActive: (Boolean) -> Unit = {}) {
             val matchedTitle = shelfTitlesSnapshot.firstOrNull { st ->
                 st.parts.any { it.stableId == item.stableId }
             }
-            val artUrl = matchedTitle?.let { shelfArtUrl(it, prefsStore.titleDetail(it.providerId, it.isSeries)) }
+            val artUrl = matchedTitle?.let { shelfArtUrl(it, prefsStore.titleDetail(it.providerId, it.isSeries, it.providerSource)) }
                 ?: titleCard?.posterUrl?.takeIf { it.isNotBlank() }
             continueMorph = ContinueMorphSession(
                 playback = built,
@@ -5129,6 +5151,7 @@ private fun ShelfRailCard(
     val where = when {
         part?.episode == null -> ""
         part.season != null -> "S${part.season}E${part.episode} · "
+        playable.group.kind == TitleKind.MOVIE -> "Part ${part.episode} · "
         else -> "E${part.episode} · "
     }
     val shown = playable.group.toShelfCard(representative, card).let {
@@ -5209,12 +5232,13 @@ internal fun TitleSearchPass(titles: List<ShelfTitle>, prefsStore: ArcPreference
                     // catalogues that do have the poster.
                     card == null ||
                         (card.posterUrl.isNullOrBlank() && card.rules < MediaCard.RULES) ||
-                        (card.source == "tmdb" && !card.logoKnown)
+                        ((card.source == "tmdb" || card.source == "tvdb") && !card.logoKnown)
                 }
                 // Asked under the work's key and with the name of the file that key belongs to, so a
                 // film the phone also holds still spends one request rather than one per copy.
                 .map { LookupRequest(it.cardKey, it.asker.title) },
             apiKey = BuildConfig.TMDB_API_KEY,
+            tvdbApiKey = BuildConfig.TVDB_API_KEY,
             onFound = { id, card -> prefsStore.rememberMediaCard(id, card) }
         )
     }
@@ -5243,6 +5267,8 @@ internal class ShelfTitle(
     val name: String = card?.title?.nullIfBlank() ?: group.displayTitle
     val isSeries: Boolean = card?.isSeries ?: (group.kind == TitleKind.SERIES)
     val providerId: Int? = card?.providerId
+    val providerSource: String = card?.source?.ifBlank { "tmdb" } ?: "tmdb"
+    val fallbackYear: Int? = card?.subtitle?.toIntOrNull()
     val posterUrl: String? = card?.posterUrl
     val wordmarkUrl: String? = card?.logoUrl
 
@@ -5280,6 +5306,80 @@ internal class ShelfTitle(
         .groupBy { (it.season ?: 0) to (it.episode ?: 0) }
         .values
         .map { slot -> slot.map { it.id } }
+
+    /** Split-movie part numbers keyed by file stableId, empty for series and normal movies. */
+    val moviePartNumbers: Map<Long, Int> = if (isSeries) emptyMap()
+    else group.parts.mapNotNull { part -> part.episode?.let { part.id to it } }.toMap()
+
+    val movieSplitParts: List<Playable> = if (isSeries) emptyList()
+    else parts.filter { it.stableId in moviePartNumbers }
+
+    val movieFullCopies: List<Playable> = if (isSeries) emptyList()
+    else parts.filter { it.stableId !in moviePartNumbers }
+
+    val hasSplitParts: Boolean = !isSeries && movieSplitParts.isNotEmpty()
+
+    internal val splitCopySlots: List<List<Long>> = if (!hasSplitParts) emptyList()
+    else group.parts
+        .filter { it.episode != null }
+        .groupBy { it.episode!! }
+        .toSortedMap()
+        .values
+        .map { slot -> slot.map { it.id } }
+
+    internal val fullCopySlots: List<List<Long>> = if (movieFullCopies.isEmpty()) emptyList()
+    else listOf(movieFullCopies.map { it.stableId })
+
+    fun isFullyOffline(savedIds: Set<Long>): Boolean = DownloadLedger.isTitleOffline(
+        hasSplitParts = hasSplitParts,
+        copySlots = copySlots,
+        splitCopySlots = splitCopySlots,
+        fullCopySlots = fullCopySlots,
+        savedIds = savedIds,
+    )
+
+    /**
+     * Keeps split-movie playback queues isolated from full single-file copies on mixed movie cards
+     * so finishing Part N advances only to Part N+1 without jumping into a full copy.
+     */
+    fun playbackQueueFor(file: Playable): Pair<List<Playable>, List<List<Long>>> = when {
+        !hasSplitParts -> parts to copySlots
+        file.stableId in moviePartNumbers -> movieSplitParts to splitCopySlots
+        else -> movieFullCopies to fullCopySlots
+    }
+
+    /** Picks which part or copy Play/Resume should open on mixed split-part + full-copy movie cards. */
+    fun nextPlayChoice(
+        resumeMs: Map<Long, Long>,
+        lastPlayedMs: Map<Long, Long>,
+        savedIds: Set<Long>
+    ): PlayOrder.Play? {
+        if (!hasSplitParts || movieFullCopies.isEmpty()) {
+            return PlayOrder.nextCopy(copySlots, resumeMs, lengths, lastPlayedMs, savedIds)
+        }
+        val splitProg = PlayOrder.progress(splitCopySlots, resumeMs, lengths, lastPlayedMs, savedIds)
+        val fullProg = PlayOrder.progress(fullCopySlots, resumeMs, lengths, lastPlayedMs, savedIds)
+        if (splitProg != null && fullProg != null) {
+            val chosen = if ((lastPlayedMs[splitProg.partId] ?: 0L) >= (lastPlayedMs[fullProg.partId] ?: 0L)) {
+                splitProg
+            } else {
+                fullProg
+            }
+            return PlayOrder.Play(chosen.partId, chosen.resumeMs)
+        }
+        splitProg?.let { return PlayOrder.Play(it.partId, it.resumeMs) }
+        fullProg?.let { return PlayOrder.Play(it.partId, it.resumeMs) }
+        val fullSaved = fullCopySlots.any { slot -> slot.any { it in savedIds } }
+        val splitFirstSaved = splitCopySlots.firstOrNull().orEmpty().any { it in savedIds }
+        val anySplitSaved = splitCopySlots.any { slot -> slot.any { it in savedIds } }
+        val preferred = when {
+            fullSaved && !splitFirstSaved -> fullCopySlots
+            anySplitSaved && !fullSaved -> splitCopySlots
+            group.parts.firstOrNull()?.episode != null -> splitCopySlots
+            else -> fullCopySlots
+        }
+        return PlayOrder.nextCopy(preferred, resumeMs, lengths, lastPlayedMs, savedIds)
+    }
 
     /** How long each file runs, so an episode watched through is passed over rather than offered again. */
     val lengths: Map<Long, Long> = parts.associate { it.stableId to it.durationMs }
@@ -5423,7 +5523,8 @@ private fun DownloadCircleTarget(
     progress: StateFlow<Map<Int, CloudProgress>>,
     onClick: () -> Unit,
     onRemove: () -> Unit,
-    queued: Boolean = false
+    queued: Boolean = false,
+    onManage: (() -> Unit)? = null
 ) {
     val published by progress.collectAsState()
     val fraction = published[progressKey]?.fraction ?: 0f
@@ -5440,9 +5541,19 @@ private fun DownloadCircleTarget(
     ) {
         if (saved) {
             MorphingMenu(
-                items = listOf(
+                items = listOfNotNull(
+                    onManage?.let { manage ->
+                        MorphingMenuItem(
+                            text = "Manage downloads",
+                            icon = HugeIcons.Download,
+                            onClick = {
+                                AppHaptics.click()
+                                manage()
+                            }
+                        )
+                    },
                     MorphingMenuItem(
-                        text = "Remove download",
+                        text = if (onManage != null) "Remove offline files" else "Remove download",
                         icon = Icons.Default.Delete,
                         isDestructive = true,
                         onClick = {
@@ -5693,12 +5804,20 @@ private fun CloudTitleInfoPage(
                 videoId = title.cardKey,
                 fileName = title.asker.title,
                 apiKey = BuildConfig.TMDB_API_KEY,
+                tvdbApiKey = BuildConfig.TVDB_API_KEY,
                 onFound = { id, found -> prefsStore.rememberMediaCard(id, found) }
             )
         }
     }
 
-    val detail = TitleDetailFetch(shown.providerId, shown.isSeries, prefsStore)
+    val detail = TitleDetailFetch(
+        shown.providerId,
+        shown.isSeries,
+        prefsStore,
+        source = shown.providerSource,
+        fallbackTitle = shown.name,
+        fallbackYear = shown.fallbackYear
+    )
     val scrollState = rememberScrollState()
     val heroHeight = rememberCollectionHeroHeight()
     val collapsePx = with(LocalDensity.current) { (heroHeight * INFO_HERO_COLLAPSE_FRACTION).toPx() }
@@ -5735,10 +5854,8 @@ private fun CloudTitleInfoPage(
     // whole page: it decides which copy Play opens, which rows say "Offline", and which circle wears a
     // tick instead of an arrow.
     val savedIds = DownloadLedger.completeIds(downloads)
-    val playChoice = PlayOrder.nextCopy(
-        slots = title.copySlots,
+    val playChoice = title.nextPlayChoice(
         resumeMs = resumeByCopy,
-        lengthsMs = title.lengths,
         lastPlayedMs = prefsStore.watchedAt,
         savedIds = savedIds
     )
@@ -5770,7 +5887,8 @@ private fun CloudTitleInfoPage(
 
     val playCopy: (Playable) -> Unit = { file ->
         prefsStore.rememberResumePosition(file.stableId, resumeByCopy[file.stableId] ?: 0L)
-        onPlay(file, title.parts, title.copySlots)
+        val (queue, slots) = title.playbackQueueFor(file)
+        onPlay(file, queue, slots)
     }
 
     // Every file the shelf holds, filed under the season and number it covers. The run-numbered files
@@ -5818,7 +5936,14 @@ private fun CloudTitleInfoPage(
     }
     // Only a show has seasons to ask for. Handed a film's id, the season endpoint answers 404, and the
     // answer would be thrown away anyway — the episode list below renders for a series alone.
-    val cataloguedEpisodes = SeasonEpisodeFetch(shown.providerId.takeIf { shown.isSeries }, season, prefsStore)
+    val cataloguedEpisodes = SeasonEpisodeFetch(
+        showId = shown.providerId.takeIf { shown.isSeries },
+        season = season,
+        prefsStore = prefsStore,
+        source = shown.providerSource,
+        fallbackTitle = shown.name,
+        fallbackYear = shown.fallbackYear
+    )
 
     /**
      * Ask where this season's openings and credit rolls are, while the viewer is still choosing an episode.
@@ -5833,8 +5958,9 @@ private fun CloudTitleInfoPage(
      * run-numbered files into it once the catalogue's lengths arrived — so the numbers here are asked as
      * they are filed, which is how the rows wear them too.
      */
-    LaunchedEffect(shown.providerId, season, filesBySeason) {
-        val providerId = shown.providerId?.takeIf { shown.isSeries } ?: return@LaunchedEffect
+    val timingTmdbId = (shown.card?.effectiveTmdbId ?: detail?.tmdbId)?.takeIf { shown.isSeries }
+    LaunchedEffect(timingTmdbId, season, filesBySeason) {
+        val providerId = timingTmdbId ?: return@LaunchedEffect
         val requests = filesBySeason[season].orEmpty().keys.sorted()
             .map { episode -> TimingRequest(providerId, season, episode) }
             .filter { prefsStore.timingFor(it) == null }
@@ -5849,6 +5975,7 @@ private fun CloudTitleInfoPage(
     var copiesSheet by remember(title) { mutableStateOf<EpisodeCopiesSheet?>(null) }
     var showFixMatchSheet by remember(title) { mutableStateOf(false) }
     var showSeriesDownloadSheet by remember(title) { mutableStateOf(false) }
+    var showSplitDownloadSheet by remember(title) { mutableStateOf(false) }
 
     val heroPx = with(LocalDensity.current) { heroHeight.toPx() }
     val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
@@ -6097,6 +6224,36 @@ private fun CloudTitleInfoPage(
                                     onClick = { showSeriesDownloadSheet = true },
                                     onRemove = { onCancelBatch(seriesVideos) }
                                 )
+                            } else if (title.hasSplitParts) {
+                                val movieCloudVideos = remember(title) { title.parts.filterIsInstance<CloudVideoItem>() }
+                                if (movieCloudVideos.isNotEmpty()) {
+                                    val activeMovieDownloads = remember(movieCloudVideos, downloads) {
+                                        movieCloudVideos.filter { downloads[it.stableId]?.isComplete == false }
+                                    }
+                                    val anyMovieArriving = activeMovieDownloads.isNotEmpty()
+                                    val runningMovie = activeMovieDownloads.firstOrNull {
+                                        KeepLine.place(keepLine, it.stableId) == KeepLine.Place.RUNNING
+                                    }
+                                    val allMovieQueued = anyMovieArriving && runningMovie == null
+                                    val isMovieOffline = remember(title, savedIds) { title.isFullyOffline(savedIds) }
+                                    val savedMovieVideos = remember(movieCloudVideos, savedIds) {
+                                        movieCloudVideos.filter { it.stableId in savedIds }
+                                    }
+                                    val movieProgressKey = (runningMovie ?: activeMovieDownloads.firstOrNull())
+                                        ?.let { downloads[it.stableId]?.fileId ?: it.fileId } ?: 0
+
+                                    DownloadCircleTarget(
+                                        size = 56.dp,
+                                        saved = isMovieOffline && !anyMovieArriving,
+                                        arriving = anyMovieArriving && !allMovieQueued,
+                                        queued = allMovieQueued,
+                                        progressKey = movieProgressKey,
+                                        progress = downloadProgress,
+                                        onClick = { showSplitDownloadSheet = true },
+                                        onManage = { showSplitDownloadSheet = true },
+                                        onRemove = { savedMovieVideos.forEach { onRemoveDownload(it) } }
+                                    )
+                                }
                             } else {
                                 downloadFile?.let { file ->
                                     DownloadCircle(
@@ -6280,10 +6437,51 @@ private fun CloudTitleInfoPage(
                     // sent as a video, an exact frame size; everything else a viewer chooses with — codec, where
                     // it was ripped from, Dolby, burn-in subtitles — was typed into the file name.
                     if (!shown.isSeries && title.parts.size > 1) {
-                        StaggeredListItem(9, "$arrivalKey:copies") {
-                            Column {
-                                InfoSectionHeading("Copies")
-                                InfoCopyList(title.parts, playFile.stableId, resumeByCopy, savedIds) { file -> playCopy(file) }
+                        if (title.hasSplitParts) {
+                            StaggeredListItem(9, "$arrivalKey:parts") {
+                                Column {
+                                    InfoSectionHeading("Parts")
+                                    InfoCopyList(
+                                        files = title.movieSplitParts,
+                                        autoPlayId = playFile.stableId,
+                                        resumeByCopy = resumeByCopy,
+                                        savedIds = savedIds,
+                                        downloads = downloads,
+                                        keepLine = keepLine,
+                                        partNumbers = title.moviePartNumbers,
+                                        onPlay = { file -> playCopy(file) }
+                                    )
+                                }
+                            }
+                            if (title.movieFullCopies.isNotEmpty()) {
+                                StaggeredListItem(10, "$arrivalKey:copies") {
+                                    Column(modifier = Modifier.padding(top = 8.dp)) {
+                                        InfoSectionHeading("Copies")
+                                        InfoCopyList(
+                                            files = title.movieFullCopies,
+                                            autoPlayId = playFile.stableId,
+                                            resumeByCopy = resumeByCopy,
+                                            savedIds = savedIds,
+                                            downloads = downloads,
+                                            keepLine = keepLine,
+                                            onPlay = { file -> playCopy(file) }
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            StaggeredListItem(9, "$arrivalKey:copies") {
+                                Column {
+                                    InfoSectionHeading("Copies")
+                                    InfoCopyList(
+                                        files = title.parts,
+                                        autoPlayId = playFile.stableId,
+                                        resumeByCopy = resumeByCopy,
+                                        savedIds = savedIds,
+                                        downloads = downloads,
+                                        keepLine = keepLine,
+                                    ) { file -> playCopy(file) }
+                                }
                             }
                         }
                     }
@@ -6460,18 +6658,21 @@ private fun CloudTitleInfoPage(
                 title = title,
                 shown = shown,
                 apiKey = BuildConfig.TMDB_API_KEY,
+                tvdbApiKey = BuildConfig.TVDB_API_KEY,
                 onDismiss = { showFixMatchSheet = false },
                 onApplyMatch = { match ->
                     val apiKey = BuildConfig.TMDB_API_KEY
+                    val tvdbApiKey = BuildConfig.TVDB_API_KEY
                     val newCard = MediaCard(
                         title = match.title,
                         subtitle = if (match.isSeries) null else match.year?.toString(),
                         posterUrl = match.posterUrl,
-                        source = "tmdb",
+                        source = match.source,
                         logoUrl = null,
                         logoKnown = true,  // user manually picked this match — mark known immediately so TitleSearchPass never re-queries it
                         providerId = match.id,
-                        isSeries = match.isSeries
+                        isSeries = match.isSeries,
+                        tmdbId = match.tmdbId
                     )
                     title.parts.forEach { part ->
                         val sub = if (newCard.isSeries) {
@@ -6487,20 +6688,39 @@ private fun CloudTitleInfoPage(
 
                     coroutineScope.launch {
                         val detail = withContext(Dispatchers.IO) {
-                            runCatching { TmdbDetails.title(apiKey, match.id, match.isSeries) }.getOrNull()
+                            runCatching {
+                                CatalogueApi.titleDetail(
+                                    apiKey,
+                                    tvdbApiKey,
+                                    match.id,
+                                    match.isSeries,
+                                    source = match.source,
+                                    fallbackTitle = match.title,
+                                    fallbackYear = match.year
+                                )
+                            }.getOrNull()
                         }
                         if (detail != null) {
-                            prefsStore.rememberTitleDetail(match.id, match.isSeries, detail)
+                            prefsStore.rememberTitleDetail(match.id, match.isSeries, detail, source = match.source)
+                            if (match.tmdbId == null && detail.tmdbId != null) {
+                                prefsStore.rememberMediaCard(title.cardKey, newCard.copy(tmdbId = detail.tmdbId))
+                            }
                         }
                         val logoUrl = withContext(Dispatchers.IO) {
-                            runCatching { TmdbDetails.logo(apiKey, match.id, match.isSeries) }.getOrNull()
+                            runCatching {
+                                CatalogueApi.logo(apiKey, tvdbApiKey, match.id, match.isSeries, source = match.source)
+                            }.getOrNull()
                         }
-                        val withLogo = newCard.copy(logoUrl = logoUrl, logoKnown = true)
+                        val resolvedTmdbId = match.tmdbId ?: detail?.tmdbId
+                        val withLogo = newCard.copy(logoUrl = logoUrl, logoKnown = true, tmdbId = resolvedTmdbId)
                         prefsStore.rememberMediaCard(title.cardKey, withLogo)
                         title.parts.forEach { part ->
                             val existing = prefsStore.mediaCards[part.stableId]
                             if (existing != null) {
-                                prefsStore.rememberMediaCard(part.stableId, existing.copy(logoUrl = logoUrl, logoKnown = true))
+                                prefsStore.rememberMediaCard(
+                                    part.stableId,
+                                    existing.copy(logoUrl = logoUrl, logoKnown = true, tmdbId = resolvedTmdbId)
+                                )
                             }
                         }
 
@@ -6510,10 +6730,20 @@ private fun CloudTitleInfoPage(
                                 ?: detail.seasons.firstOrNull { it.number > 0 }?.number
                                 ?: 1
                             val eps = withContext(Dispatchers.IO) {
-                                runCatching { TmdbDetails.episodes(apiKey, match.id, targetSeason) }.getOrNull()
+                                runCatching {
+                                    CatalogueApi.episodes(
+                                        apiKey,
+                                        tvdbApiKey,
+                                        match.id,
+                                        targetSeason,
+                                        source = match.source,
+                                        fallbackTitle = match.title,
+                                        fallbackYear = match.year
+                                    )
+                                }.getOrNull()
                             }
                             if (eps != null) {
-                                prefsStore.rememberEpisodesOf(match.id, targetSeason, eps)
+                                prefsStore.rememberEpisodesOf(match.id, targetSeason, eps, source = match.source)
                             }
                         }
                     }
@@ -6542,6 +6772,29 @@ private fun CloudTitleInfoPage(
                 }
             )
         }
+
+        if (showSplitDownloadSheet) {
+            SplitMovieDownloadSheet(
+                title = title,
+                shown = shown,
+                playFile = playFile,
+                downloads = downloads,
+                keepLine = keepLine,
+                savedIds = savedIds,
+                onDismiss = { showSplitDownloadSheet = false },
+                onDownloadFiles = { files ->
+                    showSplitDownloadSheet = false
+                    onDownloadBatch(files)
+                },
+                onCancelFiles = { files ->
+                    onCancelBatch(files)
+                },
+                onRemoveFiles = { files ->
+                    showSplitDownloadSheet = false
+                    files.forEach { onRemoveDownload(it) }
+                }
+            )
+        }
     }
 }
 
@@ -6551,6 +6804,7 @@ private fun FixMatchSheet(
     title: ShelfTitle,
     shown: ShelfTitle,
     apiKey: String,
+    tvdbApiKey: String,
     onDismiss: () -> Unit,
     onApplyMatch: (TmdbSearchResult) -> Unit
 ) {
@@ -6560,9 +6814,9 @@ private fun FixMatchSheet(
     var isApplying by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
-    LaunchedEffect(query, apiKey) {
+    LaunchedEffect(query, apiKey, tvdbApiKey) {
         val trimmed = query.trim()
-        if (trimmed.isBlank() || apiKey.isBlank()) {
+        if (trimmed.isBlank() || (apiKey.isBlank() && tvdbApiKey.isBlank())) {
             results = emptyList()
             isSearching = false
             return@LaunchedEffect
@@ -6570,9 +6824,9 @@ private fun FixMatchSheet(
         isSearching = true
         delay(300)
         val fetched = withContext(Dispatchers.IO) {
-            runCatching { TmdbSearch.search(apiKey, trimmed) }.getOrDefault(emptyList())
+            runCatching { CatalogueApi.search(apiKey, tvdbApiKey, trimmed) }.getOrDefault(emptyList())
         }
-        results = fetched.distinctBy { "${it.isSeries}:${it.id}" }
+        results = fetched.distinctBy { "${it.source}:${it.isSeries}:${it.id}" }
         isSearching = false
     }
 
@@ -6596,7 +6850,7 @@ private fun FixMatchSheet(
                 color = OneUiTextPrimary
             )
             Text(
-                text = "Search TMDB or auto-detect with updated anime rules",
+                text = "Search TMDB / TheTVDB or auto-detect with updated anime rules",
                 fontSize = 12.sp,
                 color = OneUiTextSecondary,
                 modifier = Modifier.padding(top = 2.dp, bottom = 12.dp)
@@ -6612,7 +6866,7 @@ private fun FixMatchSheet(
                         isApplying = true
                         coroutineScope.launch {
                             val detectedCard = withContext(Dispatchers.IO) {
-                                runCatching { MediaLibrary.cardFor(title.asker.title, apiKey) }.getOrNull()
+                                runCatching { MediaLibrary.cardFor(title.asker.title, apiKey, tvdbApiKey) }.getOrNull()
                             }
                             if (detectedCard?.providerId != null) {
                                 onApplyMatch(
@@ -6623,7 +6877,9 @@ private fun FixMatchSheet(
                                         isSeries = detectedCard.isSeries,
                                         posterUrl = detectedCard.posterUrl,
                                         overview = null,
-                                        isAnimation = true
+                                        isAnimation = true,
+                                        source = detectedCard.source,
+                                        tmdbId = detectedCard.tmdbId
                                     )
                                 )
                                 onDismiss()
@@ -6742,7 +6998,7 @@ private fun FixMatchSheet(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (apiKey.isBlank()) "TMDB API key not configured" else "No matching titles found",
+                        text = if (apiKey.isBlank() && tvdbApiKey.isBlank()) "Catalogue API key not configured" else "No matching titles found",
                         fontSize = 13.sp,
                         color = OneUiTextSecondary
                     )
@@ -6754,8 +7010,8 @@ private fun FixMatchSheet(
                         .fillMaxWidth()
                         .weight(1f, fill = false)
                 ) {
-                    items(results, key = { "${it.isSeries}:${it.id}" }) { item ->
-                        val isCurrentMatch = item.id == shown.providerId
+                    items(results, key = { "${it.source}:${it.isSeries}:${it.id}" }) { item ->
+                        val isCurrentMatch = item.id == shown.providerId && item.source == shown.providerSource
                         FixMatchResultRow(
                             item = item,
                             isCurrentMatch = isCurrentMatch,
@@ -7496,15 +7752,24 @@ private fun InfoCopyList(
     autoPlayId: Long?,
     resumeByCopy: Map<Long, Long>,
     savedIds: Set<Long>,
+    downloads: Map<Long, DownloadEntry> = emptyMap(),
+    keepLine: List<Long> = emptyList(),
+    partNumbers: Map<Long, Int> = emptyMap(),
     onPlay: (Playable) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         files.forEach { file ->
+            val pending = downloads[file.stableId]?.isComplete == false
+            val isArriving = pending && KeepLine.place(keepLine, file.stableId) == KeepLine.Place.RUNNING
+            val isQueued = pending && KeepLine.place(keepLine, file.stableId) == KeepLine.Place.QUEUED
             InfoCopyRow(
                 file = file,
                 isAutoPlay = file.stableId == autoPlayId,
                 resumeMs = resumeByCopy[file.stableId] ?: 0L,
                 isOffline = file.stableId in savedIds,
+                isArriving = isArriving,
+                isQueued = isQueued,
+                partNumber = partNumbers[file.stableId],
                 onPlay = onPlay
             )
         }
@@ -7527,6 +7792,9 @@ private fun InfoCopyRow(
     isAutoPlay: Boolean,
     resumeMs: Long,
     isOffline: Boolean,
+    isArriving: Boolean = false,
+    isQueued: Boolean = false,
+    partNumber: Int? = null,
     onPlay: (Playable) -> Unit
 ) {
     val read = remember(file.title, file.frameHeight) { ReleaseInfo.parse(file.title, file.frameHeight) }
@@ -7548,13 +7816,33 @@ private fun InfoCopyRow(
                 .clip(RoundedCornerShape(10.dp))
                 .background(OneUiTextSecondary.copy(alpha = 0.14f))
         ) {
-            Text(
-                text = read.quality ?: file.sizeFormatted,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = OneUiTextPrimary,
-                maxLines = 1
-            )
+            if (partNumber != null) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "Part $partNumber",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = OneUiTextPrimary,
+                        maxLines = 1
+                    )
+                    read.quality?.let { quality ->
+                        Text(
+                            text = quality,
+                            fontSize = 11.sp,
+                            color = OneUiTextSecondary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = read.quality ?: file.sizeFormatted,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = OneUiTextPrimary,
+                    maxLines = 1
+                )
+            }
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -7572,6 +7860,8 @@ private fun InfoCopyRow(
                 when {
                     file.isOnPhone -> "On this phone"
                     isOffline -> "Offline"
+                    isArriving -> "Downloading…"
+                    isQueued -> "Queued"
                     else -> "On Telegram"
                 },
                 file.sizeFormatted.takeIf { read.quality != null },
@@ -7607,14 +7897,37 @@ private fun InfoCopyRow(
                 }
             }
         }
-        Icon(
-            imageVector = Icons.Default.PlayArrow,
-            contentDescription = null,
-            tint = OneUiTextPrimary,
-            modifier = Modifier
-                .padding(top = 20.dp)
-                .size(20.dp)
-        )
+        when {
+            isArriving -> CircularProgressIndicator(
+                modifier = Modifier
+                    .padding(top = 20.dp)
+                    .size(18.dp),
+                strokeWidth = 2.dp,
+                color = OneUiTextPrimary
+            )
+            isQueued -> Box(
+                modifier = Modifier
+                    .padding(top = 20.dp)
+                    .size(16.dp)
+                    .border(1.5.dp, OneUiTextSecondary.copy(alpha = 0.7f), CircleShape)
+            )
+            isOffline -> Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = "Offline",
+                tint = Color(0xFF4CAF50),
+                modifier = Modifier
+                    .padding(top = 20.dp)
+                    .size(18.dp)
+            )
+            else -> Icon(
+                imageVector = Icons.Default.PlayArrow,
+                contentDescription = null,
+                tint = OneUiTextPrimary,
+                modifier = Modifier
+                    .padding(top = 20.dp)
+                    .size(20.dp)
+            )
+        }
     }
 }
 
@@ -7982,6 +8295,531 @@ private fun SeriesDownloadSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+private data class PickableSplitPart(
+    val partNumber: Int,
+    val file: CloudVideoItem,
+    val quality: String?,
+    val isDownloaded: Boolean,
+    val isArriving: Boolean,
+    val isQueued: Boolean
+) {
+    val canPick: Boolean get() = !isDownloaded && !isArriving && !isQueued
+}
+
+@Composable
+@OptIn(ExperimentalMaterial3Api::class)
+private fun SplitMovieDownloadSheet(
+    title: ShelfTitle,
+    shown: ShelfTitle,
+    playFile: Playable,
+    downloads: Map<Long, DownloadEntry>,
+    keepLine: List<Long>,
+    savedIds: Set<Long>,
+    onDismiss: () -> Unit,
+    onDownloadFiles: (List<CloudVideoItem>) -> Unit,
+    onCancelFiles: (List<CloudVideoItem>) -> Unit,
+    onRemoveFiles: (List<CloudVideoItem>) -> Unit
+) {
+    val freeSpaceBytes = remember {
+        runCatching {
+            val stat = StatFs(Environment.getDataDirectory().path)
+            stat.availableBytes
+        }.getOrDefault(0L)
+    }
+
+    var picking by remember { mutableStateOf(false) }
+    var picked by remember { mutableStateOf(emptySet<Long>()) }
+
+    val orderedSplitParts = remember(title) {
+        title.movieSplitParts
+            .filterIsInstance<CloudVideoItem>()
+            .mapNotNull { file -> title.moviePartNumbers[file.stableId]?.let { partNum -> partNum to file } }
+            .groupBy { it.first }
+            .toSortedMap()
+            .map { (partNum, items) -> partNum to items.first().second }
+    }
+
+    val pickable = remember(orderedSplitParts, downloads, keepLine, savedIds) {
+        orderedSplitParts.map { (partNumber, file) ->
+            val pending = downloads[file.stableId]?.isComplete == false
+            val read = ReleaseInfo.parse(file.title, file.frameHeight)
+            PickableSplitPart(
+                partNumber = partNumber,
+                file = file,
+                quality = read.quality,
+                isDownloaded = file.stableId in savedIds,
+                isArriving = pending && KeepLine.place(keepLine, file.stableId) == KeepLine.Place.RUNNING,
+                isQueued = pending && KeepLine.place(keepLine, file.stableId) == KeepLine.Place.QUEUED
+            )
+        }
+    }
+
+    val movieVideos = remember(title) { title.parts.filterIsInstance<CloudVideoItem>() }
+    val pendingDownloads = remember(movieVideos, downloads) {
+        movieVideos.filter { downloads[it.stableId]?.isComplete == false }
+    }
+    val runningDownloads = remember(pendingDownloads, keepLine) {
+        pendingDownloads.count { KeepLine.place(keepLine, it.stableId) == KeepLine.Place.RUNNING }
+    }
+    val waitingDownloads = pendingDownloads.size - runningDownloads
+    val savedCloudFiles = remember(movieVideos, savedIds) {
+        movieVideos.filter { it.stableId in savedIds }
+    }
+    val savedBytes = remember(savedCloudFiles) { savedCloudFiles.sumOf { it.sizeBytes } }
+
+    val fullCloudCopies = remember(title) { title.movieFullCopies.filterIsInstance<CloudVideoItem>() }
+
+    val options = remember(title, playFile, orderedSplitParts, fullCloudCopies, downloads, keepLine, savedIds) {
+        val list = mutableListOf<SeriesDownloadOption>()
+        val splitFiles = orderedSplitParts.map { it.second }
+        val toQueue = splitFiles.filter { it.stableId !in savedIds && downloads[it.stableId]?.isComplete != false }
+        val savedSplitCount = splitFiles.count { it.stableId in savedIds }
+
+        // 1. All / Remaining Parts
+        if (splitFiles.isNotEmpty()) {
+            val sharedQuality = splitFiles
+                .map { ReleaseInfo.parse(it.title, it.frameHeight).quality }
+                .distinct()
+                .singleOrNull()
+            val qualityTag = sharedQuality?.let { " ($it)" }.orEmpty()
+            val allDone = savedSplitCount == splitFiles.size
+            val pendingSplit = splitFiles.filter { it.stableId !in savedIds && downloads[it.stableId]?.isComplete == false }
+            val allRemainingArriving = !allDone && toQueue.isEmpty() && pendingSplit.any {
+                KeepLine.place(keepLine, it.stableId) == KeepLine.Place.RUNNING
+            }
+            val allRemainingQueued = !allDone && toQueue.isEmpty() && !allRemainingArriving && pendingSplit.isNotEmpty()
+            val totalBytes = if (allDone) splitFiles.sumOf { it.sizeBytes } else toQueue.sumOf { it.sizeBytes }
+            val sub = when {
+                allDone -> "All ${splitFiles.size} parts downloaded · ${formatFileSize(totalBytes)}"
+                allRemainingArriving -> "${pendingSplit.size} parts · Downloading…"
+                allRemainingQueued -> "${pendingSplit.size} parts · Queued"
+                toQueue.size < splitFiles.size ->
+                    "${toQueue.size} remaining of ${splitFiles.size} · ${formatFileSize(totalBytes)}"
+                else -> "${splitFiles.size} parts · ${formatFileSize(totalBytes)}"
+            }
+            list.add(
+                SeriesDownloadOption(
+                    id = "all_parts",
+                    title = "All ${splitFiles.size} Parts$qualityTag",
+                    subtitle = sub,
+                    files = toQueue,
+                    totalSizeBytes = totalBytes,
+                    isAlreadyDone = allDone,
+                    isArriving = allRemainingArriving,
+                    isQueued = allRemainingQueued
+                )
+            )
+        }
+
+        // 2. Current Part (when the Play target is a split part)
+        val currentPlayCloud = playFile as? CloudVideoItem
+        val currentPartNum = currentPlayCloud?.let { title.moviePartNumbers[it.stableId] }
+        if (currentPlayCloud != null && currentPartNum != null && splitFiles.size > 1) {
+            val isDone = currentPlayCloud.stableId in savedIds
+            val keepPlace = if (downloads[currentPlayCloud.stableId]?.isComplete == false) {
+                KeepLine.place(keepLine, currentPlayCloud.stableId)
+            } else {
+                KeepLine.Place.NONE
+            }
+            val isArriving = keepPlace == KeepLine.Place.RUNNING
+            val isQueued = keepPlace == KeepLine.Place.QUEUED
+            val sub = when {
+                isDone -> "Downloaded · ${formatFileSize(currentPlayCloud.sizeBytes)}"
+                isArriving -> "Downloading… · ${formatFileSize(currentPlayCloud.sizeBytes)}"
+                isQueued -> "Queued · ${formatFileSize(currentPlayCloud.sizeBytes)}"
+                else -> "${formatFileSize(currentPlayCloud.sizeBytes)} · Tap to download"
+            }
+            list.add(
+                SeriesDownloadOption(
+                    id = "current_part",
+                    title = "Current Part (Part $currentPartNum)",
+                    subtitle = sub,
+                    files = listOf(currentPlayCloud),
+                    totalSizeBytes = currentPlayCloud.sizeBytes,
+                    isAlreadyDone = isDone,
+                    isArriving = isArriving,
+                    isQueued = isQueued
+                )
+            )
+        }
+
+        // 3. Choose Parts
+        if (toQueue.size > 1) {
+            list.add(
+                SeriesDownloadOption(
+                    id = "choose",
+                    title = "Choose Parts",
+                    subtitle = "Pick specific parts to keep offline",
+                    files = emptyList(),
+                    totalSizeBytes = 0L
+                )
+            )
+        }
+
+        // 4. Full single-file copies on mixed cards
+        fullCloudCopies.forEach { copy ->
+            val read = ReleaseInfo.parse(copy.title, copy.frameHeight)
+            val isDone = copy.stableId in savedIds
+            val keepPlace = if (downloads[copy.stableId]?.isComplete == false) {
+                KeepLine.place(keepLine, copy.stableId)
+            } else {
+                KeepLine.Place.NONE
+            }
+            val isArriving = keepPlace == KeepLine.Place.RUNNING
+            val isQueued = keepPlace == KeepLine.Place.QUEUED
+            val sub = when {
+                isDone -> "Downloaded · ${formatFileSize(copy.sizeBytes)}"
+                isArriving -> "Downloading… · ${formatFileSize(copy.sizeBytes)}"
+                isQueued -> "Queued · ${formatFileSize(copy.sizeBytes)}"
+                else -> "${formatFileSize(copy.sizeBytes)} · Single file"
+            }
+            list.add(
+                SeriesDownloadOption(
+                    id = "full_${copy.stableId}",
+                    title = "Full Movie (${read.quality ?: copy.sizeFormatted})",
+                    subtitle = sub,
+                    files = listOf(copy),
+                    totalSizeBytes = copy.sizeBytes,
+                    isAlreadyDone = isDone,
+                    isArriving = isArriving,
+                    isQueued = isQueued
+                )
+            )
+        }
+
+        list
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = OneUiBackground,
+        contentColor = OneUiTextPrimary,
+        scrimColor = Color.Black.copy(alpha = 0.55f)
+    ) {
+        FrostedModalPanel {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .physicsBounceOverscroll()
+                    .heightIn(max = 520.dp)
+                    .then(if (picking) Modifier else Modifier.verticalScroll(rememberScrollState()))
+                    .padding(start = 20.dp, end = 20.dp, bottom = 32.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Download Movie",
+                            fontSize = 12.sp,
+                            color = OneUiTextSecondary,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = shown.name,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = OneUiTextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (freeSpaceBytes > 0L) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(OneUiTextSecondary.copy(alpha = 0.12f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "${formatFileSize(freeSpaceBytes)} free",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = OneUiTextSecondary
+                            )
+                        }
+                    }
+                }
+
+                if (picking) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    SplitMoviePartPicker(
+                        parts = pickable,
+                        freeSpaceBytes = freeSpaceBytes,
+                        picked = picked,
+                        onToggle = { id ->
+                            picked = if (id in picked) picked - id else picked + id
+                        },
+                        onSelectAll = {
+                            picked = pickable.filter { it.canPick }.map { it.file.stableId }.toSet()
+                        },
+                        onClear = { picked = emptySet() },
+                        onBack = { picking = false },
+                        onConfirm = onDownloadFiles
+                    )
+                } else {
+                    if (pendingDownloads.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        ActiveDownloadsBanner(
+                            runningCount = runningDownloads,
+                            waitingCount = waitingDownloads,
+                            onCancelAll = { onCancelFiles(pendingDownloads) }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        options.forEach { option ->
+                            val notEnoughSpace = freeSpaceBytes > 0L &&
+                                !option.isAlreadyDone &&
+                                option.totalSizeBytes > freeSpaceBytes
+
+                            DownloadOptionCard(
+                                option = option,
+                                notEnoughSpace = notEnoughSpace,
+                                onClick = {
+                                    if (option.id == "choose") {
+                                        AppHaptics.click()
+                                        picking = true
+                                    } else if (!option.isAlreadyDone && !option.isArriving &&
+                                        !option.isQueued && !notEnoughSpace
+                                    ) {
+                                        AppHaptics.click()
+                                        onDownloadFiles(option.files)
+                                    }
+                                }
+                            )
+                        }
+
+                        if (savedCloudFiles.isNotEmpty()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(OneUiPillSurface)
+                                    .jellyClick(interactionSource = null, indication = null) {
+                                        AppHaptics.destructive()
+                                        onRemoveFiles(savedCloudFiles)
+                                    }
+                                    .padding(14.dp)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .clip(CircleShape)
+                                        .background(OneUiBackground.copy(alpha = 0.65f))
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = null,
+                                        tint = Color(0xFFFF5252),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Remove ${savedCloudFiles.size} offline ${if (savedCloudFiles.size == 1) "file" else "files"}",
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFFFF5252)
+                                    )
+                                    Text(
+                                        text = "${formatFileSize(savedBytes)} saved on device",
+                                        fontSize = 12.sp,
+                                        color = OneUiTextSecondary,
+                                        modifier = Modifier.padding(top = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SplitMoviePartPicker(
+    parts: List<PickableSplitPart>,
+    freeSpaceBytes: Long,
+    picked: Set<Long>,
+    onToggle: (Long) -> Unit,
+    onSelectAll: () -> Unit,
+    onClear: () -> Unit,
+    onBack: () -> Unit,
+    onConfirm: (List<CloudVideoItem>) -> Unit
+) {
+    val open = parts.filter { it.canPick }
+    val chosen = parts.filter { it.file.stableId in picked }
+    val totalBytes = chosen.sumOf { it.file.sizeBytes }
+    val notEnoughSpace = freeSpaceBytes > 0L && totalBytes > freeSpaceBytes
+    val everything = open.isNotEmpty() && chosen.size == open.size
+    val canGo = chosen.isNotEmpty() && !notEnoughSpace
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            CloudPill(text = "Back", onClick = onBack)
+            Spacer(modifier = Modifier.weight(1f))
+            if (open.isNotEmpty()) {
+                CloudPill(
+                    text = if (everything) "Clear" else "Select all",
+                    onClick = { if (everything) onClear() else onSelectAll() }
+                )
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "${chosen.size} of ${open.size} still to keep",
+                fontSize = 12.sp,
+                color = OneUiTextSecondary,
+                fontWeight = FontWeight.Medium
+            )
+            if (chosen.isNotEmpty()) {
+                Text(
+                    text = "   ·   ${formatFileSize(totalBytes)}",
+                    fontSize = 12.sp,
+                    color = OneUiTextSecondary
+                )
+            }
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 300.dp)
+                .physicsBounceOverscroll()
+                .verticalScroll(rememberScrollState())
+        ) {
+            parts.forEach { part ->
+                val id = part.file.stableId
+                val isChecked = id in picked
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .then(
+                            if (part.canPick) {
+                                Modifier.jellyClick(interactionSource = null, indication = null, onClick = {
+                                    AppHaptics.toggle(!isChecked)
+                                    onToggle(id)
+                                })
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .padding(vertical = 9.dp, horizontal = 2.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
+                        when {
+                            part.isDownloaded -> Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                tint = Color(0xFF4CAF50),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            part.isArriving -> CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = OneUiTextPrimary
+                            )
+                            part.isQueued -> Box(
+                                modifier = Modifier
+                                    .size(15.dp)
+                                    .border(1.5.dp, OneUiTextSecondary.copy(alpha = 0.7f), CircleShape)
+                            )
+                            else -> Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(21.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (isChecked) OneUiTextPrimary else Color.Transparent)
+                                    .border(
+                                        width = 1.5.dp,
+                                        color = if (isChecked) OneUiTextPrimary else OneUiTextSecondary.copy(alpha = 0.5f),
+                                        shape = RoundedCornerShape(7.dp)
+                                    )
+                            ) {
+                                if (isChecked) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = OneUiBackground,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Part ${part.partNumber}",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (part.canPick) OneUiTextPrimary else OneUiTextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val footer = listOfNotNull(
+                            part.quality,
+                            part.file.sizeFormatted,
+                            formatDuration(part.file.durationMs).takeIf { part.file.durationMs > 0L },
+                            when {
+                                part.isDownloaded -> "Downloaded"
+                                part.isArriving -> "Downloading…"
+                                part.isQueued -> "Queued"
+                                else -> null
+                            }
+                        ).joinToString("   ·   ")
+                        Text(text = footer, fontSize = 11.sp, color = OneUiTextSecondary, maxLines = 1)
+                    }
+                }
+            }
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (canGo) OneUiTextPrimary else OneUiPillSurface)
+                .then(
+                    if (canGo) {
+                        Modifier.jellyClick(interactionSource = null, indication = null, onClick = {
+                            AppHaptics.click()
+                            onConfirm(chosen.map { it.file })
+                        })
+                    } else {
+                        Modifier
+                    }
+                )
+                .padding(vertical = 14.dp)
+        ) {
+            Text(
+                text = when {
+                    chosen.isEmpty() -> "Pick at least one part"
+                    notEnoughSpace -> "Not enough storage · ${formatFileSize(totalBytes)} needed"
+                    else -> "Download ${chosen.size} part${if (chosen.size == 1) "" else "s"}"
+                },
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (canGo) OneUiBackground else OneUiTextSecondary
+            )
         }
     }
 }
@@ -8421,16 +9259,33 @@ internal fun rememberCachedArt(url: String?, targetWidthPx: Int): Bitmap? {
  * open and it is open because somebody asked for it.
  */
 @Composable
-internal fun TitleDetailFetch(providerId: Int?, isSeries: Boolean, prefsStore: ArcPreferencesStore): TitleDetail? {
-    LaunchedEffect(providerId, isSeries) {
+internal fun TitleDetailFetch(
+    providerId: Int?,
+    isSeries: Boolean,
+    prefsStore: ArcPreferencesStore,
+    source: String = "tmdb",
+    fallbackTitle: String? = null,
+    fallbackYear: Int? = null
+): TitleDetail? {
+    LaunchedEffect(providerId, isSeries, source) {
         val id = providerId ?: return@LaunchedEffect
-        if (prefsStore.titleDetails.containsKey(titleDetailKey(id, isSeries))) return@LaunchedEffect
+        if (prefsStore.titleDetails.containsKey(titleDetailKey(id, isSeries, source))) return@LaunchedEffect
         val fetched = withContext(Dispatchers.IO) {
-            runCatching { TmdbDetails.title(BuildConfig.TMDB_API_KEY, id, isSeries) }.getOrNull()
+            runCatching {
+                CatalogueApi.titleDetail(
+                    BuildConfig.TMDB_API_KEY,
+                    BuildConfig.TVDB_API_KEY,
+                    id,
+                    isSeries,
+                    source = source,
+                    fallbackTitle = fallbackTitle,
+                    fallbackYear = fallbackYear
+                )
+            }.getOrNull()
         }
-        if (fetched != null) prefsStore.rememberTitleDetail(id, isSeries, fetched)
+        if (fetched != null) prefsStore.rememberTitleDetail(id, isSeries, fetched, source = source)
     }
-    return prefsStore.titleDetail(providerId, isSeries)
+    return prefsStore.titleDetail(providerId, isSeries, source)
 }
 
 /**
@@ -8444,11 +9299,16 @@ internal fun TitleDetailFetch(providerId: Int?, isSeries: Boolean, prefsStore: A
 private data class PersonLookup(val detail: PersonDetail?, val settled: Boolean)
 
 @Composable
-private fun PersonDetailFetch(personId: Int?, name: String, prefsStore: ArcPreferencesStore): PersonLookup {
-    var settled by remember(personId, name) { mutableStateOf(false) }
-    LaunchedEffect(personId, name) {
+private fun PersonDetailFetch(
+    personId: Int?,
+    name: String,
+    source: String,
+    prefsStore: ArcPreferencesStore
+): PersonLookup {
+    var settled by remember(personId, name, source) { mutableStateOf(false) }
+    LaunchedEffect(personId, name, source) {
         settled = false
-        val cached = personId?.let { prefsStore.personDetail(it) }
+        val cached = personId?.let { prefsStore.personDetail(it, source) }
             ?: prefsStore.personDetails.values.firstOrNull { it.name.equals(name, ignoreCase = true) }
         if (cached != null) {
             settled = true
@@ -8456,14 +9316,19 @@ private fun PersonDetailFetch(personId: Int?, name: String, prefsStore: ArcPrefe
         }
         val fetched = withContext(Dispatchers.IO) {
             runCatching {
-                val id = personId ?: TmdbPeople.idByName(BuildConfig.TMDB_API_KEY, name)
-                id?.let { TmdbPeople.person(BuildConfig.TMDB_API_KEY, it) }
+                CatalogueApi.person(
+                    BuildConfig.TMDB_API_KEY,
+                    BuildConfig.TVDB_API_KEY,
+                    personId,
+                    name,
+                    source
+                )
             }.getOrNull()
         }
         if (fetched != null) prefsStore.rememberPersonDetail(fetched)
         settled = true
     }
-    val detail = personId?.let { prefsStore.personDetail(it) }
+    val detail = personId?.let { prefsStore.personDetail(it, source) }
         ?: prefsStore.personDetails.values.firstOrNull { it.name.equals(name, ignoreCase = true) }
     return PersonLookup(detail, settled || detail != null)
 }
@@ -8499,7 +9364,7 @@ private fun PersonPage(
     isMorphClosing: Boolean = false,
     onReopenFromClosing: () -> Unit = {},
 ) {
-    val lookup = PersonDetailFetch(member.personId, member.name, prefsStore)
+    val lookup = PersonDetailFetch(member.personId, member.name, member.source, prefsStore)
     val person = lookup.detail
     val fetching = person == null && !lookup.settled
     val gridState = rememberLazyGridState()
@@ -8985,7 +9850,15 @@ internal fun shelfArtUrl(title: ShelfTitle, detail: TitleDetail?): String? =
 /** The same, read through the store so a card redraws the moment its detail lands. */
 @Composable
 internal fun rememberShelfArtUrl(title: ShelfTitle, prefsStore: ArcPreferencesStore): String? =
-    shelfArtUrl(title, prefsStore.titleDetail(title.providerId, title.isSeries))
+    shelfArtUrl(title, prefsStore.titleDetail(title.providerId, title.isSeries, title.providerSource))
+
+private data class WarmTarget(
+    val id: Int,
+    val isSeries: Boolean,
+    val source: String,
+    val title: String,
+    val year: Int?
+)
 
 /**
  * Asks the catalogue about every title on the shelf, once, so each card can wear the shot its page will.
@@ -8997,16 +9870,32 @@ internal fun rememberShelfArtUrl(title: ShelfTitle, prefsStore: ArcPreferencesSt
 @Composable
 internal fun ShelfArtworkWarmPass(titles: List<ShelfTitle>, prefsStore: ArcPreferencesStore) {
     val wanted = remember(titles) {
-        titles.mapNotNull { title -> title.providerId?.let { it to title.isSeries } }.distinct()
+        titles.mapNotNull { title ->
+            title.providerId?.let {
+                WarmTarget(it, title.isSeries, title.providerSource, title.name, title.fallbackYear)
+            }
+        }.distinctBy { "${it.source}:${it.isSeries}:${it.id}" }
     }
     LaunchedEffect(wanted, prefsStore) {
-        val missing = wanted.filter { (id, series) -> prefsStore.titleDetail(id, series) == null }
+        val missing = wanted.filter { prefsStore.titleDetail(it.id, it.isSeries, it.source) == null }
         if (missing.isEmpty()) return@LaunchedEffect
-        missing.forEach { (id, series) ->
+        missing.forEach { target ->
             val fetched = withContext(Dispatchers.IO) {
-                runCatching { TmdbDetails.title(BuildConfig.TMDB_API_KEY, id, series) }.getOrNull()
+                runCatching {
+                    CatalogueApi.titleDetail(
+                        BuildConfig.TMDB_API_KEY,
+                        BuildConfig.TVDB_API_KEY,
+                        target.id,
+                        target.isSeries,
+                        source = target.source,
+                        fallbackTitle = target.title,
+                        fallbackYear = target.year
+                    )
+                }.getOrNull()
             }
-            if (fetched != null) prefsStore.rememberTitleDetail(id, series, fetched, persist = false)
+            if (fetched != null) {
+                prefsStore.rememberTitleDetail(target.id, target.isSeries, fetched, persist = false, source = target.source)
+            }
         }
         prefsStore.persistTitleDetails()
     }
@@ -9014,16 +9903,33 @@ internal fun ShelfArtworkWarmPass(titles: List<ShelfTitle>, prefsStore: ArcPrefe
 
 /** One season's episodes, asked when the page shows that season and kept only for the session. */
 @Composable
-private fun SeasonEpisodeFetch(showId: Int?, season: Int, prefsStore: ArcPreferencesStore): List<EpisodeDetail>? {
+private fun SeasonEpisodeFetch(
+    showId: Int?,
+    season: Int,
+    prefsStore: ArcPreferencesStore,
+    source: String = "tmdb",
+    fallbackTitle: String? = null,
+    fallbackYear: Int? = null
+): List<EpisodeDetail>? {
     val id = showId ?: return emptyList()
-    LaunchedEffect(id, season) {
-        if (prefsStore.episodesOf(id, season) != null) return@LaunchedEffect
+    LaunchedEffect(id, season, source) {
+        if (prefsStore.episodesOf(id, season, source) != null) return@LaunchedEffect
         val fetched = withContext(Dispatchers.IO) {
-            runCatching { TmdbDetails.episodes(BuildConfig.TMDB_API_KEY, id, season) }.getOrNull()
+            runCatching {
+                CatalogueApi.episodes(
+                    BuildConfig.TMDB_API_KEY,
+                    BuildConfig.TVDB_API_KEY,
+                    id,
+                    season,
+                    source = source,
+                    fallbackTitle = fallbackTitle,
+                    fallbackYear = fallbackYear
+                )
+            }.getOrNull()
         }
-        if (fetched != null) prefsStore.rememberEpisodesOf(id, season, fetched)
+        if (fetched != null) prefsStore.rememberEpisodesOf(id, season, fetched, source = source)
     }
-    return prefsStore.episodesOf(id, season)
+    return prefsStore.episodesOf(id, season, source)
 }
 
 /** The one action a Cloud screen offers outside its own list: go and get more files. */
@@ -9163,15 +10069,28 @@ private fun keptFilms(
     }
     return entries.values.map { entry ->
         val title = byCopy[entry.stableId]
-        val fileTitle = title?.parts?.firstOrNull { it.stableId == entry.stableId }?.title
+        val file = title?.parts?.firstOrNull { it.stableId == entry.stableId }
+        val fileTitle = file?.title
+        val baseName = title?.name?.takeIf { it.isNotBlank() }
+            ?: fileTitle?.takeIf { it.isNotBlank() }
+            ?: "A kept film the shelf no longer names"
+        val displayName = if (title != null && title.hasSplitParts) {
+            val partNum = title.moviePartNumbers[entry.stableId]
+            if (partNum != null) {
+                "$baseName · Part $partNum"
+            } else {
+                val quality = file?.let { ReleaseInfo.parse(it.title, it.frameHeight).quality }
+                "$baseName · ${quality ?: "Full"}"
+            }
+        } else {
+            baseName
+        }
         val landed = DownloadNotices.landedBytes(entry.sizeBytes, progress[entry.fileId])
         val place = KeepLine.place(keepLine, entry.stableId)
         KeptFilm(
             entry = entry,
             title = title,
-            name = title?.name?.takeIf { it.isNotBlank() }
-                ?: fileTitle?.takeIf { it.isNotBlank() }
-                ?: "A kept film the shelf no longer names",
+            name = displayName,
             // A film the ledger calls whole is whole; its row does not need Telegram to still be
             // reporting bytes for it, and after a restart nothing is.
             landed = if (entry.isComplete) entry.sizeBytes else landed,
@@ -9466,6 +10385,46 @@ private fun DownloadFilmRow(
 }
 
 @Composable
+internal fun rememberLiveLanHost(context: Context, active: Boolean): String? {
+    var host by remember(active) { mutableStateOf(TvAddress.lanHost()) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (active) host = TvAddress.lanHost()
+    }
+    DisposableEffect(context, active) {
+        if (!active) {
+            onDispose { }
+        } else {
+            val mainHandler = Handler(Looper.getMainLooper())
+            val refresh = { mainHandler.post { host = TvAddress.lanHost() } }
+            val connectivity = context.applicationContext.getSystemService(ConnectivityManager::class.java)
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    refresh()
+                }
+
+                override fun onLost(network: Network) {
+                    refresh()
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    refresh()
+                }
+            }
+            val registered = connectivity != null && runCatching {
+                connectivity.registerDefaultNetworkCallback(callback)
+                true
+            }.getOrDefault(false)
+            onDispose {
+                if (registered) {
+                    runCatching { connectivity?.unregisterNetworkCallback(callback) }
+                }
+            }
+        }
+    }
+    return host
+}
+
+@Composable
 private fun SettingsContent(
     snapshot: MediaLibrarySnapshot,
     prefsStore: ArcPreferencesStore,
@@ -9490,11 +10449,16 @@ private fun SettingsContent(
     // The device's answer, not this app's, so it is re-read every time the page is looked at again —
     // which is also the moment the viewer has most likely just come back from changing it.
     var notificationsAllowed by remember { mutableStateOf(DownloadNotifier.canNotify(context)) }
-    // The TV door is this app's own answer rather than the system's, so unlike the one above it is not
-    // re-read on resume: nothing moves it except the switch below.
+    // Re-read whenever this screen resumes or the service reports a state change (15m idle shutoff,
+    // Android 15 dataSync timeout, or port bind error) so the switch cannot stay stuck ON.
     var tvServer by remember { mutableStateOf(TvServerConfigStore.load(context)) }
+    val tvServerState by TvServerService.state.collectAsState()
+    LaunchedEffect(tvServerState) {
+        tvServer = TvServerConfigStore.load(context)
+    }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         notificationsAllowed = DownloadNotifier.canNotify(context)
+        tvServer = TvServerConfigStore.load(context)
     }
 
     // One line carries both the answer and the doing, in that order of priority: a transfer that has
@@ -9663,6 +10627,9 @@ private fun SettingsContent(
                         Switch(
                             checked = tvServer.enabled,
                             onCheckedChange = { want ->
+                                if (want && DownloadNotifier.needsPermissionAsk(context)) {
+                                    onAskNotifications()
+                                }
                                 tvServer = tvServer.copy(enabled = want)
                                 // Stored before the service is told, because the service reads its own
                                 // picture from disk rather than from this screen.
@@ -9672,12 +10639,21 @@ private fun SettingsContent(
                         )
                     }
 
+                    val failedState = tvServerState as? TvServerState.Failed
+                    if (!tvServer.enabled && failedState != null) {
+                        Text(
+                            text = failedState.reason,
+                            fontSize = 12.sp,
+                            color = OneUiDestructive
+                        )
+                    }
+
                     AnimatedVisibility(visible = tvServer.enabled) {
                         // The address is still worth reading out loud, because that is what the TV types if
                         // its own network sweep missed this phone. The key below is never typed: a TV that
                         // pairs gets one over the wire, and this line exists so a hand-entered setup or a
                         // re-pair after "New" can be done at all.
-                        val host = remember { TvAddress.lanHost() }
+                        val host = rememberLiveLanHost(context, active = tvServer.enabled)
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
                                 text = if (host == null) {
@@ -9688,6 +10664,19 @@ private fun SettingsContent(
                                 fontSize = 13.sp,
                                 fontFamily = if (host == null) FontFamily.Default else FontFamily.Monospace,
                                 color = if (host == null) OneUiTextSecondary else OneUiTextPrimary
+                            )
+                            Text(
+                                text = when (val state = tvServerState) {
+                                    is TvServerState.Running -> if (state.activeStreams > 0) {
+                                        "Streaming to TV"
+                                    } else {
+                                        "Waiting for TV · turns off automatically after 15 min idle"
+                                    }
+                                    is TvServerState.Failed -> state.reason
+                                    TvServerState.Stopped -> "Starting TV server…"
+                                },
+                                fontSize = 12.sp,
+                                color = if (tvServerState is TvServerState.Failed) OneUiDestructive else OneUiTextSecondary
                             )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -10163,8 +11152,31 @@ private fun SettingsContent(
                         fontSize = 12.sp,
                         color = OneUiTextSecondary
                     )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(0xFF6CD591))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "tvdb",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFF102A1C)
+                            )
+                        }
+                        Text(
+                            text = "Fallback metadata & artwork provided by TheTVDB.com.",
+                            fontSize = 12.sp,
+                            color = OneUiTextSecondary
+                        )
+                    }
                     Text(
-                        text = "Series artwork comes from AniList, and Wikipedia fills in titles the others miss.",
+                        text = "Series artwork comes from AniList, and IMDb/Wikipedia fill in titles the others miss.",
                         fontSize = 12.sp,
                         color = OneUiTextSecondary
                     )
@@ -11146,12 +12158,26 @@ internal fun HeroVideoPlayerScreen(
     val titleCard = playback.titleCard ?: prefsStore.mediaCards[video.id]
     val wordmarkUrl = titleCard?.logoUrl?.takeIf { !isControlsLocked }
     val parsedTitle = remember(video.title) { MediaNameParser.parse(video.title) }
+    val splitMovieParts = remember(playback.playlist, playback.copySlots, titleCard?.isSeries) {
+        if (playback.copySlots.size <= 1 || titleCard?.isSeries == true) {
+            emptyMap()
+        } else {
+            val parsed = playback.playlist.mapNotNull { row ->
+                TitleGroups.splitPartOf(row.title)?.let { row.id to it }
+            }
+            val confirmed = parsed.groupBy { it.second.template }
+                .filterValues { list -> list.map { it.second.partNumber }.distinct().size >= 2 }
+                .keys
+            parsed.filter { it.second.template in confirmed }
+                .associate { (id, split) -> id to split.partNumber }
+        }
+    }
     val playerTitle = titleCard?.title ?: when (val guess = parsedTitle) {
         is MediaGuess.Movie -> guess.title
         is MediaGuess.Episode -> guess.series
         is MediaGuess.Unnamed -> guess.fallback
     }
-    val playerSubtitle = when (val guess = parsedTitle) {
+    val playerSubtitle = splitMovieParts[video.id]?.let { "Part $it" } ?: when (val guess = parsedTitle) {
         is MediaGuess.Episode -> NextUp.labelFor(video.title)
         is MediaGuess.Movie -> titleCard?.subtitle ?: guess.year?.toString()
         is MediaGuess.Unnamed -> titleCard?.subtitle
@@ -11173,8 +12199,9 @@ internal fun HeroVideoPlayerScreen(
      * Null for anything the shelf never resolved: a local import, or a title whose catalogue row has no
      * backdrop. Those keep the file's own extracted frame.
      */
+    val cardSource = titleCard?.source?.ifBlank { "tmdb" } ?: "tmdb"
     val loadingArtUrl = prefsStore
-        .titleDetail(titleCard?.providerId, titleCard?.isSeries == true)?.backdropUrl
+        .titleDetail(titleCard?.providerId, titleCard?.isSeries == true, cardSource)?.backdropUrl
         ?: titleCard?.posterUrl
     val loadingArt = rememberCachedArt(loadingArtUrl, PosterCache.HERO_WIDTH_PX)
 
@@ -11755,11 +12782,14 @@ internal fun HeroVideoPlayerScreen(
         }
     }
 
+    val playerCardSource = titleCard?.source?.ifBlank { "tmdb" } ?: "tmdb"
     val timingDetail = prefsStore.titleDetail(
         titleCard?.providerId,
-        isSeries = titleCard?.isSeries == true
+        isSeries = titleCard?.isSeries == true,
+        source = playerCardSource
     )
     val timingSeasons = timingDetail?.seasons.orEmpty()
+    val timingTmdbId = titleCard?.effectiveTmdbId ?: timingDetail?.tmdbId
 
     /**
      * This part's marks, judged against the copy actually on screen, and the second a tap would jump to.
@@ -11794,9 +12824,9 @@ internal fun HeroVideoPlayerScreen(
      * ninety-minute finale refuses its credits mark rather than inventing one — and the moment the
      * player reports, the judgement is made over again against the truth.
      */
-    val partRequest = timingRequestFor(titleCard?.providerId, parsedTitle, timingSeasons)
+    val partRequest = timingRequestFor(timingTmdbId, parsedTitle, timingSeasons)
     val cataloguedEpisodeMinutes = partRequest?.season?.let { season ->
-        prefsStore.episodesOf(titleCard?.providerId, season)
+        prefsStore.episodesOf(titleCard?.providerId, season, playerCardSource)
             ?.firstOrNull { it.number == partRequest.episode }?.runtimeMinutes
     } ?: timingDetail?.runtimeMinutes ?: 0
     val marksJudgedAgainstMs = when {
@@ -11836,7 +12866,7 @@ internal fun HeroVideoPlayerScreen(
             // the leave — measured on the emulator, where E5's tap out found E6's credits start.
             val ownName = MediaNameParser.parse(video.title)
             val timings = prefsStore
-                .timingFor(timingRequestFor(titleCard?.providerId, ownName, timingSeasons))
+                .timingFor(timingRequestFor(timingTmdbId, ownName, timingSeasons))
                 ?.let { TimingTrust.believe(it, activeEngine.durationMs) }
             if (timings != null && activeEngine.headBelongsTo(video.id) &&
                 StoryIsOver.isOver(timings, activeEngine.resumablePositionMs)
@@ -11980,10 +13010,10 @@ internal fun HeroVideoPlayerScreen(
      * page's first frame, so they are a key: an episode that could not be placed on the opening frame is
      * asked about as soon as the catalogue says how long its show is, rather than going unmarked forever.
      */
-    LaunchedEffect(video.id, titleCard?.providerId, timingSeasons) {
+    LaunchedEffect(video.id, timingTmdbId, timingSeasons) {
         val requests = listOfNotNull(
-            timingRequestFor(titleCard?.providerId, parsedTitle, timingSeasons),
-            nextVideo?.title?.let { timingRequestFor(titleCard?.providerId, MediaNameParser.parse(it), timingSeasons) }
+            timingRequestFor(timingTmdbId, parsedTitle, timingSeasons),
+            nextVideo?.title?.let { timingRequestFor(timingTmdbId, MediaNameParser.parse(it), timingSeasons) }
         ).distinctBy { it.key }
             .filter { prefsStore.timingFor(it) == null }
         if (requests.isEmpty()) return@LaunchedEffect
@@ -12017,14 +13047,17 @@ internal fun HeroVideoPlayerScreen(
             )
         )
         if (!engine.isAtEnd || !isOffered) return@LaunchedEffect
-        for (second in NextUp.COUNTDOWN_SECONDS downTo 1) {
-            nextUpSeconds = second
-            delay(1_000L)
-            // Rewound, paused, or carried on by the stall watchdog: the ending was not the ending after
-            // all, and the card has to come off rather than jump the film sideways.
-            if (!engine.isAtEnd || engine.stoppedOnPurpose) {
-                nextUpSeconds = 0
-                return@LaunchedEffect
+        val isSplitMovieHandover = splitMovieParts[video.id] != null && splitMovieParts[upcoming.id] != null
+        if (!isSplitMovieHandover) {
+            for (second in NextUp.COUNTDOWN_SECONDS downTo 1) {
+                nextUpSeconds = second
+                delay(1_000L)
+                // Rewound, paused, or carried on by the stall watchdog: the ending was not the ending after
+                // all, and the card has to come off rather than jump the film sideways.
+                if (!engine.isAtEnd || engine.stoppedOnPurpose) {
+                    nextUpSeconds = 0
+                    return@LaunchedEffect
+                }
             }
         }
         nextUpSeconds = 0
@@ -12760,7 +13793,7 @@ internal fun HeroVideoPlayerScreen(
                 onSkipIntro = if (isSkipIntroOffered) {
                     { skipIntroToMs?.let(engine::seekTo); Unit }
                 } else null,
-                nextLabel = nextVideo?.let { NextUp.labelFor(it.title) },
+                nextLabel = nextVideo?.let { NextUp.labelFor(it.title, splitMovieParts[it.id]) },
                 onNext = nextVideo?.takeIf { hasNext }?.let { upcoming ->
                     {
                         nextUpSeconds = 0
@@ -13612,7 +14645,7 @@ internal fun HeroVideoPlayerScreen(
                                 color = Color.White.copy(alpha = 0.66f)
                             )
                             Text(
-                                text = NextUp.labelFor(upcoming.title),
+                                text = NextUp.labelFor(upcoming.title, splitMovieParts[upcoming.id]),
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color.White,

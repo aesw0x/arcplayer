@@ -48,7 +48,12 @@ object MediaLibrary {
      * [requests] is expected to hold only the cards the store does not already have — a refusal is a
      * stored answer too, and asking again on every launch would only be slower.
      */
-    fun search(requests: List<LookupRequest>, apiKey: String, onFound: (Long, MediaCard) -> Unit) {
+    fun search(
+        requests: List<LookupRequest>,
+        apiKey: String,
+        tvdbApiKey: String = "",
+        onFound: (Long, MediaCard) -> Unit
+    ) {
         val queue = requests.filter { inFlight.putIfAbsent(it.videoId, Unit) == null }
         if (queue.isEmpty()) return
         scope.launch {
@@ -56,7 +61,7 @@ object MediaLibrary {
             var unanswered = 0
             for ((index, request) in queue.take(PASS_LIMIT).withIndex()) {
                 if (index > 0) delay(if (unanswered == 0) SPACING_MS else COOLDOWN_MS)
-                val card = runCatching { cardFor(request.fileName, apiKey) }.getOrNull()
+                val card = runCatching { cardFor(request.fileName, apiKey, tvdbApiKey) }.getOrNull()
                 if (card == null) {
                     if (++unanswered >= GIVE_UP_AFTER) break
                     continue
@@ -81,11 +86,17 @@ object MediaLibrary {
      * saying they care about this title. So it gets another ask then — one per open, never two at a
      * time, and with the marker dropped on the way out so the next open can ask again.
      */
-    fun askNow(videoId: Long, fileName: String, apiKey: String, onFound: (Long, MediaCard) -> Unit) {
+    fun askNow(
+        videoId: Long,
+        fileName: String,
+        apiKey: String,
+        tvdbApiKey: String = "",
+        onFound: (Long, MediaCard) -> Unit
+    ) {
         if (inFlight.putIfAbsent(videoId, Unit) != null) return
         scope.launch {
             try {
-                cardFor(fileName, apiKey)?.let { onFound(videoId, it) }
+                cardFor(fileName, apiKey, tvdbApiKey)?.let { onFound(videoId, it) }
             } finally {
                 inFlight.remove(videoId)
             }
@@ -98,17 +109,24 @@ object MediaLibrary {
      * Blocking, and never called from a composable. Null means nobody got back to us, which is not the
      * same as nobody knowing — see [MediaOutcome.Unreachable].
      */
-    fun cardFor(fileName: String, apiKey: String): MediaCard? {
+    fun cardFor(fileName: String, apiKey: String, tvdbApiKey: String = ""): MediaCard? {
         val guess = MediaNameParser.parse(fileName)
         if (guess is MediaGuess.Unnamed) return MediaCard.unresolved(guess)
-        return when (val outcome = MediaSources.lookup(guess, apiKey)) {
-            // TMDB is the only catalogue asked for a wordmark, so a card from it has been through
-            // that step whether or not anything came back; a card from anywhere else has not been
-            // asked at all and must not be re-asked on the strength of a missing logo.
+        return when (val outcome = MediaSources.lookup(guess, apiKey, tvdbApiKey)) {
+            // TMDB and TVDB are the catalogues asked for a wordmark, so a card from them has been
+            // through that step whether or not anything came back; a card from anywhere else has not
+            // been asked at all and must not be re-asked on the strength of a missing logo.
             is MediaOutcome.Found -> with(outcome.match) {
                 MediaCard(
-                    title, subtitle, posterUrl, source, logoUrl,
-                    logoKnown = source == "tmdb", providerId = providerId, isSeries = isSeries
+                    title = title,
+                    subtitle = subtitle,
+                    posterUrl = posterUrl,
+                    source = source,
+                    logoUrl = logoUrl,
+                    logoKnown = source == "tmdb" || source == "tvdb",
+                    providerId = providerId,
+                    isSeries = isSeries,
+                    tmdbId = tmdbId
                 )
             }
             MediaOutcome.NoMatch -> MediaCard.unresolved(guess)

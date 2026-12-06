@@ -497,7 +497,8 @@ internal fun CollectionScreens(
                 )
             title.parts.firstOrNull { it.stableId == choice?.partId }?.let { file ->
                 prefsStore.rememberResumePosition(file.stableId, choice!!.resumeMs)
-                onShelfPlay(file, title.parts, title.copySlots, title.card, origin)
+                val (queue, slots) = title.playbackQueueFor(file)
+                onShelfPlay(file, queue, slots, title.card, origin)
             }
         } else entry.local?.let { onLocalPlay(it, snapshot.videos, origin) }
     }
@@ -902,7 +903,16 @@ private fun CollectionHero(titles: List<ShelfTitle>, prefs: ArcPreferencesStore,
         ) { page ->
             val title = titles.getOrNull(page) ?: return@HorizontalPager
             val nearby = abs(page - pager.currentPage) <= 1
-            val detail = if (nearby) TitleDetailFetch(title.providerId, title.isSeries, prefs) else null
+            val detail = if (nearby) {
+                TitleDetailFetch(
+                    title.providerId,
+                    title.isSeries,
+                    prefs,
+                    source = title.providerSource,
+                    fallbackTitle = title.name,
+                    fallbackYear = title.fallbackYear
+                )
+            } else null
             val logo = rememberCachedArt(if (nearby) title.wordmarkUrl else null, 640)
             val metadata = listOfNotNull(detail?.startYear?.toString(), if (title.isSeries) "Series" else "Movie",
                 detail?.runtimeMinutes?.takeIf { it > 0 }?.let(::formatRuntime), detail?.genres?.firstOrNull()).joinToString(" · ")
@@ -1029,7 +1039,16 @@ private fun defocusAndDim(radiusPx: Float, keep: Float): RenderEffect {
 private fun HeroArtPage(title: ShelfTitle, prefs: ArcPreferencesStore, slide: Float, arrival: HeroArrival) {
     val poster = rememberCachedArt(title.posterUrl, 1_000)
     val nearby = abs(slide) <= 1f
-    val detail = if (nearby) TitleDetailFetch(title.providerId, title.isSeries, prefs) else null
+    val detail = if (nearby) {
+        TitleDetailFetch(
+            title.providerId,
+            title.isSeries,
+            prefs,
+            source = title.providerSource,
+            fallbackTitle = title.name,
+            fallbackYear = title.fallbackYear
+        )
+    } else null
     val backdrop = rememberCachedArt(detail?.backdropUrl, 1_100) ?: poster
     Box(Modifier.graphicsLayer { translationX = slide * size.width }.fillMaxSize().clipToBounds()) {
         if (backdrop == null) CollectionImage(null, awaiting = true)
@@ -1144,7 +1163,7 @@ private fun CollectionPoster(
             // already says — and it waits for one kept copy in every part of the work, because a series
             // with episode three saved is not a series you can watch offline, and a card that said
             // otherwise would be the lie that gets someone onto a plane.
-            if (!isHidden && title.copySlots.isNotEmpty() && title.copySlots.all { slot -> slot.any { it in savedIds } }) {
+            if (!isHidden && title.isFullyOffline(savedIds)) {
                 Box(Modifier.align(Alignment.BottomStart).padding(8.dp).background(Color.Black.copy(alpha = 0.45f), CircleShape).padding(4.dp)) {
                     Icon(
                         imageVector = HugeIcons.Download,
@@ -1180,7 +1199,10 @@ private fun CollectionContinueCard(
 ) {
     val progress = entry.progress
     val part = entry.title?.group?.parts?.firstOrNull { it.id == progress.partId }
-    val episode = part?.episode?.let { number -> part.season?.let { "S$it · E$number" } ?: "Episode $number" }
+    val episode = part?.episode?.let { number ->
+        if (entry.title?.isSeries == false) "Part $number"
+        else part.season?.let { "S$it · E$number" } ?: "Episode $number"
+    }
     val remaining = if (progress.lengthMs > 0L) "${(progress.remainingMs + 59_999L) / 60_000L}m left" else "Resume"
     // The rail names the copy it is about to open, not the card that carries it: a film watched from
     // `Movies/` is still a file on this phone even though its poster came off the channel.

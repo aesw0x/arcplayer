@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class StreamDescription(
     val sizeBytes: Long,
@@ -41,23 +42,23 @@ class TvCloudStreams(private val repository: CloudRepository) {
 
             current?.let { held ->
                 if (held.session.stableId != item.stableId) {
-                    if (held.handles == 0) {
-                        idleClose?.cancel()
-                        held.session.close()
-                        current = null
-                    } else {
-                        return@withLock StreamOpenResult.Busy
-                    }
+                    // Switching films immediately displaces the previous TV session's open handles
+                    // instead of making the TV wait 20s or fail with 503 Busy during rapid zapping.
+                    idleClose?.cancel()
+                    val lingering = held.activeHandles.toList()
+                    held.activeHandles.clear()
+                    lingering.forEach { it.closeWithoutCallback() }
+                    held.session.close()
+                    current = null
                 } else {
                     idleClose?.cancel()
-                    held.handles++
                     return@withLock opened(item, held)
                 }
             }
 
             when (val result = repository.openTvReadSession(item.cloudVideo)) {
                 is TvOpenResult.Opened -> {
-                    val held = HeldSession(result.session, handles = 1)
+                    val held = HeldSession(result.session)
                     current = held
                     opened(item, held)
                 }
@@ -74,8 +75,32 @@ class TvCloudStreams(private val repository: CloudRepository) {
                     if (closed) return@withLock
                     closed = true
                     idleClose?.cancel()
-                    current?.session?.close()
+                    val held = current
                     current = null
+                    held?.activeHandles?.toList()?.forEach { it.closeWithoutCallback() }
+                    held?.activeHandles?.clear()
+                    held?.session?.close()
+                }
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    fun closeBlocking(timeoutMs: Long = 2_000L) {
+        runBlocking(Dispatchers.IO) {
+            try {
+                withTimeoutOrNull(timeoutMs) {
+                    mutex.withLock {
+                        if (closed) return@withLock
+                        closed = true
+                        idleClose?.cancel()
+                        val held = current
+                        current = null
+                        held?.activeHandles?.toList()?.forEach { it.closeWithoutCallback() }
+                        held?.activeHandles?.clear()
+                        held?.session?.close()
+                    }
                 }
             } finally {
                 scope.cancel()
@@ -85,22 +110,23 @@ class TvCloudStreams(private val repository: CloudRepository) {
 
     private fun opened(item: TvShelfItem, held: HeldSession): StreamOpenResult.Opened {
         val handle = held.session.openHandle()
-        return StreamOpenResult.Opened(
-            TvCloudSource(
-                sizeBytes = item.sizeBytes,
-                contentType = item.contentType,
-                handle = handle,
-                onClose = { release(held) },
-            )
+        lateinit var source: TvCloudSource
+        source = TvCloudSource(
+            sizeBytes = item.sizeBytes,
+            contentType = item.contentType,
+            handle = handle,
+            onClose = { release(held, source) },
         )
+        held.activeHandles.add(source)
+        return StreamOpenResult.Opened(source)
     }
 
-    private fun release(held: HeldSession) {
+    private fun release(held: HeldSession, source: TvCloudSource) {
         runBlocking {
             mutex.withLock {
+                held.activeHandles.remove(source)
                 if (current !== held || closed) return@withLock
-                held.handles--
-                if (held.handles == 0) scheduleIdleClose(held)
+                if (held.activeHandles.isEmpty()) scheduleIdleClose(held)
             }
         }
     }
@@ -110,7 +136,7 @@ class TvCloudStreams(private val repository: CloudRepository) {
         idleClose = scope.launch {
             delay(IDLE_CLOSE_MS)
             mutex.withLock {
-                if (current !== held || held.handles != 0 || closed) return@withLock
+                if (current !== held || held.activeHandles.isNotEmpty() || closed) return@withLock
                 current = null
                 held.session.close()
             }
@@ -119,7 +145,7 @@ class TvCloudStreams(private val repository: CloudRepository) {
 
     private class HeldSession(
         val session: CloudRepository.TvReadSession,
-        var handles: Int,
+        val activeHandles: LinkedHashSet<TvCloudSource> = LinkedHashSet(),
     )
 
     private class TvCloudSource(
@@ -137,6 +163,11 @@ class TvCloudStreams(private val repository: CloudRepository) {
             if (!closed.compareAndSet(false, true)) return
             handle.close()
             onClose()
+        }
+
+        fun closeWithoutCallback() {
+            if (!closed.compareAndSet(false, true)) return
+            handle.close()
         }
     }
 

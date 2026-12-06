@@ -18,6 +18,8 @@ import java.util.zip.GZIPInputStream
  * captive portal answered — arrives as null, since the caller's job is to try the next catalogue
  * rather than to report which one broke.
  */
+internal data class JsonResponse(val code: Int, val body: JSONObject?)
+
 internal object HttpJson {
 
     private const val TAG = "ArcMeta"
@@ -25,9 +27,15 @@ internal object HttpJson {
     private const val READ_MS = 12_000
     private const val USER_AGENT = "ArcPlayer/1.0"
 
-    fun get(url: String): JSONObject? = exchange(url, null)
+    fun get(url: String, headers: Map<String, String> = emptyMap()): JSONObject? =
+        exchange(url, null, headers)
 
-    fun post(url: String, body: String): JSONObject? = exchange(url, body)
+    fun post(url: String, body: String, headers: Map<String, String> = emptyMap()): JSONObject? =
+        exchange(url, body, headers)
+
+    /** GET that preserves non-2xx HTTP status codes so bearer-token clients can refresh on 401. */
+    fun getResponse(url: String, headers: Map<String, String> = emptyMap()): JsonResponse? =
+        exchangeResponse(url, null, headers)
 
     /** Raw bytes for artwork. Null means the same thing as it does for JSON: nothing usable arrived. */
     fun getBytes(url: String): ByteArray? = runCatching {
@@ -67,7 +75,14 @@ internal object HttpJson {
     private fun encode(value: String): String =
         URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
-    private fun exchange(address: String, body: String?): JSONObject? = runCatching {
+    private fun exchange(address: String, body: String?, headers: Map<String, String>): JSONObject? =
+        exchangeResponse(address, body, headers)?.takeIf { it.code in 200..299 }?.body
+
+    private fun exchangeResponse(
+        address: String,
+        body: String?,
+        headers: Map<String, String>
+    ): JsonResponse? = runCatching {
         val connection = (URL(address).openConnection() as HttpURLConnection).apply {
             requestMethod = if (body == null) "GET" else "POST"
             connectTimeout = CONNECT_MS
@@ -77,6 +92,7 @@ internal object HttpJson {
             setRequestProperty("User-Agent", USER_AGENT)
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Accept-Encoding", "gzip")
+            headers.forEach { (key, value) -> setRequestProperty(key, value) }
             if (body != null) {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -84,11 +100,12 @@ internal object HttpJson {
             }
         }
         try {
-            if (connection.responseCode !in 200..299) {
+            val code = connection.responseCode
+            if (code !in 200..299) {
                 // A catalogue that answers 403 and one that has no entry look identical to the caller,
                 // and both store a refusal. Without this line a moved endpoint is invisible.
-                if (BuildConfig.DEBUG) Log.w(TAG, "${connection.responseCode} $address")
-                return null
+                if (BuildConfig.DEBUG) Log.w(TAG, "$code $address")
+                return@runCatching JsonResponse(code, null)
             }
             val text = connection.inputStream.use { stream ->
                 val opened = if ("gzip".equals(connection.contentEncoding, ignoreCase = true)) {
@@ -99,7 +116,7 @@ internal object HttpJson {
                     sink.toString("UTF-8")
                 }
             }
-            JSONObject(text)
+            JsonResponse(code, JSONObject(text))
         } finally {
             connection.disconnect()
         }

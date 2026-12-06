@@ -95,6 +95,7 @@ jobs:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TVDB_API_KEY: ${{ secrets.TVDB_API_KEY }}
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
@@ -104,7 +105,7 @@ jobs:
           VERSION_CODE: ${{ needs.version.outputs.code }}
         run: |
           set -euo pipefail
-          for key in TG_API_ID TG_API_HASH TMDB_API_KEY RELEASE_KEYSTORE_BASE64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD; do
+          for key in TG_API_ID TG_API_HASH TMDB_API_KEY TVDB_API_KEY RELEASE_KEYSTORE_BASE64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD; do
             if [ -z "${!key}" ]; then
               printf '::error::Missing repository secret: %s\n' "$key"
               exit 1
@@ -122,7 +123,7 @@ jobs:
           const { execFileSync } = require('node:child_process');
           const buildTools = path.join(process.env.ANDROID_HOME, 'build-tools/35.0.0');
           const generated = fs.readFileSync('app/build/generated/source/buildConfig/github/release/com/aeswox/arcplayer/BuildConfig.java', 'utf8');
-          for (const key of ['TG_API_ID', 'TG_API_HASH', 'TMDB_API_KEY']) {
+          for (const key of ['TG_API_ID', 'TG_API_HASH', 'TMDB_API_KEY', 'TVDB_API_KEY']) {
             const literal = key === 'TG_API_ID' ? String(Number(process.env[key])) : JSON.stringify(process.env[key]);
             if (!generated.includes(`${key} = ${literal};`)) throw new Error(`${key} was not compiled into the release.`);
           }
@@ -148,7 +149,7 @@ jobs:
             }
             const dex = Buffer.concat(entries.filter(x => /^classes\d*\.dex$/.test(x)).map(x =>
               execFileSync('unzip', ['-p', apk, x], { maxBuffer: 64 * 1024 * 1024 })));
-            for (const key of ['TG_API_HASH', 'TMDB_API_KEY']) {
+            for (const key of ['TG_API_HASH', 'TMDB_API_KEY', 'TVDB_API_KEY']) {
               if (!dex.includes(Buffer.from(process.env[key]))) throw new Error(`${key} missing from ${abi} APK.`);
             }
             const name = `ArcPlayer-${process.env.VERSION_NAME}-${abi}.apk`;

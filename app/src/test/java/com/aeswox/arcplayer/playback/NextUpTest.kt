@@ -310,4 +310,19 @@ class NextUpTest {
     fun aFilmIsNamedByItsTitleAndYear() {
         assertEquals("Inception (2010)", NextUp.labelFor("Inception.2010.1080p.BluRay.x264.mp4"))
     }
+
+    @Test
+    fun splitMoviePartNumberOverridesFallbackTitle() {
+        assertEquals(
+            "Part 2",
+            NextUp.labelFor(
+                "Spider Man Brand New Day 2026 TRUE WEB DL 4K HDR part002 mkv",
+                splitPartNumber = 2
+            )
+        )
+        assertEquals(
+            "The Witch Part 1 The Subversion (2018)",
+            NextUp.labelFor("The.Witch.Part.1.The.Subversion.2018.1080p.mkv")
+        )
+    }
 }

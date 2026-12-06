@@ -68,6 +68,7 @@ import com.aeswox.arcplayer.tvserver.TvAddress
 import com.aeswox.arcplayer.tvserver.TvPairing
 import com.aeswox.arcplayer.tvserver.TvServerConfigStore
 import com.aeswox.arcplayer.tvserver.TvServerService
+import com.aeswox.arcplayer.tvserver.TvServerState
 import com.aeswox.arcplayer.ui.animations.JellySkeleton
 import com.aeswox.arcplayer.ui.animations.StaggeredListItem
 import com.aeswox.arcplayer.ui.animations.jellyTabCrossSlide
@@ -148,9 +149,10 @@ internal fun ArcTvApp(
             files.filterIsInstance<CloudVideoItem>(), slots, card)
     }
     fun playTitle(title: ShelfTitle) {
-        val choice = PlayOrder.nextCopy(title.copySlots, prefs.resumePositions, title.lengths, prefs.watchedAt, shelf.savedIds)
+        val choice = title.nextPlayChoice(prefs.resumePositions, prefs.watchedAt, shelf.savedIds)
         val file = title.parts.firstOrNull { it.stableId == choice?.partId } ?: title.representative
-        play(file, title.parts, title.copySlots, title.card)
+        val (queue, slots) = title.playbackQueueFor(file)
+        play(file, queue, slots, title.card)
     }
     fun perform(action: suspend () -> Unit) {
         if (busy) return
@@ -317,7 +319,10 @@ internal fun ArcTvApp(
                                     onDownload = ::keepOffline,
                                     onCancelDownload = { scope.launch { repository.cancelDownload(it) } },
                                     onRemoveDownload = { scope.launch { repository.removeDownload(it) } },
-                                    onPlay = { play(it, selected.parts, selected.copySlots, selected.card) },
+                                    onPlay = {
+                                        val (queue, slots) = selected.playbackQueueFor(it)
+                                        play(it, queue, slots, selected.card)
+                                    },
                                     onBack = { titleKey = null },
                                     onNavigate = { titleKey = null; page = it })
                             }
@@ -397,7 +402,7 @@ private fun TvBrowseShell(
             // chips and cards need something behind them to read against.
             if (page == TvPage.HOME) {
                 val hero = shelf.featured.firstOrNull() ?: shelf.titles.firstOrNull()
-                val art = hero?.let { shelfArtUrl(it, prefs.titleDetail(it.providerId, it.isSeries)) }
+                val art = hero?.let { shelfArtUrl(it, prefs.titleDetail(it.providerId, it.isSeries, it.providerSource)) }
                 if (art != null) {
                     TvArtwork(art, null, Modifier.fillMaxSize().graphicsLayer { alpha = .22f }, 1280)
                     Box(Modifier.fillMaxSize().background(
@@ -514,7 +519,7 @@ private fun TvHome(shelf: CollectionShelf, prefs: ArcPreferencesStore, busy: Boo
                     items(shelf.continuing, key = { it.key }) { item ->
                         StaggeredListItem(index = shelf.continuing.indexOf(item), arrivalKey = "tv_cont_${item.key}") {
                             val title = item.title ?: item.keptOf
-                            TvPoster(item.name, title?.let { shelfArtUrl(it, prefs.titleDetail(it.providerId, it.isSeries)) },
+                            TvPoster(item.name, title?.let { shelfArtUrl(it, prefs.titleDetail(it.providerId, it.isSeries, it.providerSource)) },
                                 Modifier.width(232.dp), true, { onResume(item) }) {
                                 val ratio = if (item.progress.lengthMs > 0) item.progress.resumeMs.toFloat() / item.progress.lengthMs else 0f
                                 LinearProgressIndicator(progress = { ratio.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().height(3.dp), color = TvColors.Accent, trackColor = Color.White.copy(alpha = .15f))
@@ -554,7 +559,7 @@ private fun TvFeaturedCard(title: ShelfTitle, prefs: ArcPreferencesStore, onClic
             .clip(TvCardShape)
             .clickable(interactionSource = presses, indication = null, onClick = onClick),
     ) {
-        TvArtwork(shelfArtUrl(title, prefs.titleDetail(title.providerId, title.isSeries)), title.name, Modifier.fillMaxSize(), 600)
+        TvArtwork(shelfArtUrl(title, prefs.titleDetail(title.providerId, title.isSeries, title.providerSource)), title.name, Modifier.fillMaxSize(), 600)
         Box(Modifier.fillMaxSize().background(
             Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .78f)))))
         Row(
@@ -660,6 +665,10 @@ private fun TvSettings(shelf: CollectionShelf, prefs: ArcPreferencesStore, snaps
     var confirmCreate by remember { mutableStateOf(false) }
     val context = LocalContext.current
     var tvServer by remember { mutableStateOf(TvServerConfigStore.load(context)) }
+    val tvServerState by TvServerService.state.collectAsState()
+    LaunchedEffect(tvServerState) {
+        tvServer = TvServerConfigStore.load(context)
+    }
     val pairings by TvPairing.pending.collectAsState()
     LaunchedEffect(pairings.isEmpty()) {
         while (pairings.isNotEmpty()) {
@@ -723,10 +732,23 @@ private fun TvSettings(shelf: CollectionShelf, prefs: ArcPreferencesStore, snaps
                         modifier = Modifier.semantics { contentDescription = "Serve films to a TV" },
                     )
                 }
+                val failedState = tvServerState as? TvServerState.Failed
+                if (!tvServer.enabled && failedState != null) {
+                    Text(failedState.reason, color = Color(0xFFFF6B6B), fontSize = 12.sp)
+                }
                 if (tvServer.enabled) {
-                    val host = remember { TvAddress.lanHost() }
+                    val host = rememberLiveLanHost(context, active = tvServer.enabled)
                     Text(host?.let { "http://$it:${tvServer.port}" } ?: "No LAN address available",
                         color = TvColors.Muted, fontSize = 13.sp)
+                    Text(
+                        when (val state = tvServerState) {
+                            is TvServerState.Running -> if (state.activeStreams > 0) "Streaming to TV" else "Waiting for TV · turns off automatically after 15 min idle"
+                            is TvServerState.Failed -> state.reason
+                            TvServerState.Stopped -> "Starting TV server…"
+                        },
+                        color = if (tvServerState is TvServerState.Failed) Color(0xFFFF6B6B) else TvColors.Muted,
+                        fontSize = 12.sp,
+                    )
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(tvServer.token, color = TvColors.Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
                         TvAction("New key", {
@@ -773,7 +795,7 @@ private fun TvSettings(shelf: CollectionShelf, prefs: ArcPreferencesStore, snaps
         item { TvEmpty("Arc Player ${BuildConfig.VERSION_NAME}", if (touch)
             "Touch, keyboard and controller friendly. Playback powered by VideoLAN LibVLC and Media3 (ExoPlayer), selectable in Settings; Telegram connectivity powered by TDLib."
             else "Built for your remote. Use the directional buttons to browse, OK to select, and Back to return. Playback powered by VideoLAN LibVLC and Media3 (ExoPlayer), selectable in Settings; Telegram connectivity powered by TDLib.") }
-        item { TvEmpty("Data sources", "This product uses the TMDB API but is not endorsed or certified by TMDB. Additional metadata comes from AniList, IMDb and Wikipedia. Artwork belongs to its respective owners.") }
+        item { TvEmpty("Data sources", "This product uses the TMDB API but is not endorsed or certified by TMDB. Fallback metadata and artwork provided by TheTVDB.com (tvdb). Additional metadata comes from AniList, IMDb and Wikipedia. Artwork belongs to its respective owners.") }
     }
     if (confirmCreate) FrostedDialog(
         onDismissRequest = { confirmCreate = false },

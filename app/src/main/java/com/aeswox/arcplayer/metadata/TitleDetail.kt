@@ -42,7 +42,8 @@ data class CastMember(
     val role: String,
     val photoUrl: String?,
     /** The catalogue's own person id, which is what a cast headshot opens a page with. */
-    val personId: Int? = null
+    val personId: Int? = null,
+    val source: String = "tmdb"
 )
 
 /** One episode, as the catalogue numbers it. */
@@ -86,7 +87,8 @@ data class TitleDetail(
     val maturity: String?,
     /** The catalogue's own score, which is not IMDb's and is labelled as such wherever it is shown. */
     val voteScore: Double?,
-    val seasonsFetched: Boolean = false
+    val seasonsFetched: Boolean = false,
+    val tmdbId: Int? = null
 ) {
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -105,6 +107,7 @@ data class TitleDetail(
         put("maturity", maturity ?: JSONObject.NULL)
         put("vote", voteScore ?: JSONObject.NULL)
         put("seasonsFetched", seasonsFetched)
+        put("tmdbId", tmdbId ?: JSONObject.NULL)
     }
 
     companion object {
@@ -123,7 +126,8 @@ data class TitleDetail(
                     name,
                     row.optString("role").orEmpty(),
                     row.optString("photo").nullIfBlank(),
-                    row.optInt("personId").takeIf { it > 0 }
+                    row.optInt("personId").takeIf { it > 0 },
+                    row.optString("source").ifBlank { "tmdb" }
                 )
             }
             val seasons = obj.optJSONArray("seasons").objects().mapNotNull { row ->
@@ -150,7 +154,8 @@ data class TitleDetail(
                 backdropUrl = obj.optString("backdrop").nullIfBlank(),
                 maturity = obj.optString("maturity").nullIfBlank(),
                 voteScore = obj.optDouble("vote").takeIf { !it.isNaN() && it > 0.0 },
-                seasonsFetched = obj.optBoolean("seasonsFetched")
+                seasonsFetched = obj.optBoolean("seasonsFetched"),
+                tmdbId = obj.optInt("tmdbId").takeIf { it > 0 }
             )
         }
     }
@@ -161,6 +166,7 @@ private fun CastMember.toJson(): JSONObject = JSONObject()
     .put("role", role)
     .put("photo", photoUrl ?: JSONObject.NULL)
     .put("personId", personId ?: JSONObject.NULL)
+    .put("source", source)
 
 private fun SeasonCard.toJson(): JSONObject = JSONObject()
     .put("number", number)
@@ -200,12 +206,12 @@ object TmdbDetails {
         return if (isSeries) tv(response) else movie(response)
     }
 
-    /** One season's episodes, which is the only place TMDB puts an episode's still and synopsis. */
-    fun episodes(apiKey: String, showId: Int, season: Int): List<EpisodeDetail> {
-        if (apiKey.isBlank() || showId <= 0) return emptyList()
+    /** One season's episodes, or null when the request failed. */
+    fun episodesOrNull(apiKey: String, showId: Int, season: Int): List<EpisodeDetail>? {
+        if (apiKey.isBlank() || showId <= 0) return null
         val response = HttpJson.get(
             HttpJson.url("$BASE/tv/$showId/season/$season", "api_key" to apiKey, "language" to "en-US")
-        ) ?: return emptyList()
+        ) ?: return null
         return response.optJSONArray("episodes").objects().mapNotNull { row ->
             val number = row.optInt("episode_number", -1)
             if (number < 0) return@mapNotNull null
@@ -220,6 +226,10 @@ object TmdbDetails {
             )
         }.sortedBy { it.number }
     }
+
+    /** One season's episodes, which is the only place TMDB puts an episode's still and synopsis. */
+    fun episodes(apiKey: String, showId: Int, season: Int): List<EpisodeDetail> =
+        episodesOrNull(apiKey, showId, season).orEmpty()
 
     /** The wordmark for one entry, or null when TMDB has none. */
     fun logo(apiKey: String, providerId: Int, isSeries: Boolean): String? {
@@ -318,7 +328,9 @@ data class TmdbSearchResult(
     val isSeries: Boolean,
     val posterUrl: String?,
     val overview: String?,
-    val isAnimation: Boolean
+    val isAnimation: Boolean,
+    val source: String = "tmdb",
+    val tmdbId: Int? = null
 )
 
 /** Direct search against TMDB for movies and TV series. */
@@ -684,8 +696,10 @@ object AbsoluteSeasons {
  * Where one title's detail is filed in the cache: the catalogue's own id and its kind, because a film
  * and a show can carry the same number and are different works.
  */
-fun titleDetailKey(providerId: Int, isSeries: Boolean): String =
-    "$providerId/${if (isSeries) "tv" else "movie"}"
+fun titleDetailKey(providerId: Int, isSeries: Boolean, source: String = "tmdb"): String {
+    val base = "$providerId/${if (isSeries) "tv" else "movie"}"
+    return if (source.isBlank() || source == "tmdb") base else "$source:$base"
+}
 
 /** Two and a half hours of a title's own runtime, in the shape the meta row shows it. */
 fun formatRuntime(minutes: Int): String = when {

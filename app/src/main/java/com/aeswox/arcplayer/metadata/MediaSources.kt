@@ -373,7 +373,10 @@ internal class WikipediaSource : MediaSource {
  * notice. A reply that is not the shape expected is [MediaOutcome.Unreachable] and not a refusal, so
  * a moved URL leaves the cards askable instead of naming a whole chat after nothing.
  */
-internal class ImdbSource(private val tmdb: TmdbSource? = null) : MediaSource {
+internal class ImdbSource(
+    private val tmdb: TmdbSource? = null,
+    private val tvdb: TvdbSource? = null
+) : MediaSource {
 
     override val name = "imdb"
 
@@ -395,7 +398,9 @@ internal class ImdbSource(private val tmdb: TmdbSource? = null) : MediaSource {
         if (chosen < 0) return MediaOutcome.NoMatch
         val row = works[chosen]
         val poster = imdbPoster(row.optJSONObject("i")?.optString("imageUrl"))
-        val bridged = row.optString("id").nullIfBlank()?.let { tmdb?.byImdbId(it, guess) }
+        val bridged = row.optString("id").nullIfBlank()?.let { imdbId ->
+            tmdb?.byImdbId(imdbId, guess) ?: tvdb?.byImdbId(imdbId, guess)
+        }
         if (bridged != null) return MediaOutcome.Found(bridged.copy(posterUrl = bridged.posterUrl ?: poster))
         return MediaOutcome.Found(
             MediaMatch(

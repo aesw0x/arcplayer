@@ -92,14 +92,44 @@ object TitleGroups {
     /**
      * How many numbered siblings a name needs before the library calls it a show.
      *
-     * Three is a bet about anime archives, which are the numbered runs this exists to catch, and it is
-     * low enough that a film franchise's first three sequels will land on one card. Nothing is lost by
-     * that: each part is still playable on its own, and only the poster is shared.
+     * Three is a bet about anime archives, which are the numbered runs this exists to catch;
+     * movie sequels (e.g. Kung Fu Panda 2, 3, 4) are excluded by [numberedRuns] when their files
+     * carry distinct release years or sit beside an unnumbered original starting at part 2.
      */
     private const val RUN_MIN = 3
 
+    private val videoContainers = setOf(
+        "mkv", "mp4", "avi", "mov", "wmv", "flv", "m4v", "f4v", "m2ts", "mts", "ts",
+        "webm", "mpg", "mpeg", "3gp", "vob", "ogv", "divx", "rmvb", "asf"
+    )
+    private val splitSeparators = Regex("[\\s\u00A0_.,;:'\"|/\\\\-]+")
+    private val splitMarker = Regex("\\b(part|pt|cd|disc|disk)\\s*0*(\\d{1,3})\\b")
+
     /** Titles come out of the parser as words joined by single spaces, so the number is the last one. */
     private val trailingNumber = Regex("^(.+)\\s(\\d{1,4})$")
+
+    internal data class SplitPart(val template: String, val partNumber: Int)
+
+    /**
+     * Extracts a split-file suffix (`Part 01`, `Pt 2`, `CD1`, `Disc 2`, ...) together with the
+     * normalized template formed by replacing its part number with `#`. Files that share an
+     * identical template and differ only by sequential part number are parts of one movie rather
+     * than alternative copies.
+     */
+    internal fun splitPartOf(fileName: String): SplitPart? {
+        val base = fileName.substringAfterLast('/').substringAfterLast('\\')
+        val ext = base.substringAfterLast('.', "").lowercase()
+        val withoutExt = if (ext in videoContainers) base.substringBeforeLast('.') else base
+        var normalized = withoutExt.lowercase().replace(splitSeparators, " ").trim()
+        val trailingToken = normalized.substringAfterLast(' ', "")
+        if (trailingToken in videoContainers) {
+            normalized = normalized.substringBeforeLast(' ', "").trim()
+        }
+        val match = splitMarker.findAll(normalized).lastOrNull() ?: return null
+        val number = match.groupValues[2].toIntOrNull()?.takeIf { it in 1..999 } ?: return null
+        val template = normalized.replaceRange(match.range, "${match.groupValues[1]} #")
+        return SplitPart(template, number)
+    }
 
     private class MovieEntry(val candidate: TitleCandidate, val at: Int, val title: String, val year: Int?)
 
@@ -185,6 +215,9 @@ object TitleGroups {
      * Only a name with at least [RUN_MIN] numbered siblings is returned. One file called "Rocky 2" is a
      * sequel and stays its own film; a hundred called "One Piece 800" through "One Piece 1000" are an
      * anime, and the archive saying so is evidence the parser would never read out of one name alone.
+     *
+     * Sequel runs (e.g. "Kung Fu Panda 2 (2011)", "3 (2016)", "4 (2024)") are excluded when their
+     * siblings carry distinct release years or start at part 2 beside an unnumbered original.
      */
     private fun numberedRuns(
         movies: Map<String, MutableList<MovieEntry>>,
@@ -195,7 +228,15 @@ object TitleGroups {
             val numbered = trailingNumberOf(entries.first().title, thisYear) ?: return@forEach
             runs.getOrPut(TitleScore.key(numbered.stem)) { ArrayList() }.add(bucketKey to numbered)
         }
-        return runs.filter { it.value.size >= RUN_MIN }
+        return runs.filter { (stemKey, buckets) ->
+            if (buckets.size < RUN_MIN) return@filter false
+            val distinctYears = buckets
+                .flatMap { (bucketKey, _) -> movies.getValue(bucketKey).mapNotNull { it.year } }
+                .distinct()
+            if (distinctYears.size >= 2) return@filter false
+            val startsAtSequelTwo = buckets.minOf { it.second.number } == 2
+            !(startsAtSequelTwo && stemKey in movies)
+        }
     }
 
     /** The name and the part number of a title that ends in a number, or null when it does not. */
@@ -242,18 +283,71 @@ object TitleGroups {
         // claim only counts where one exists, so two silent names still fall back to the old rule and
         // the heavier file goes first; equal claims and equal sizes are the same upload twice, and the
         // copy that arrived first keeps its place.
-        val sorted = entries
-            .map { it to rank(it.candidate) }
-            .sortedWith(
-                compareByDescending<Pair<MovieEntry, CopyRank>> { it.second }.thenBy { it.first.at }
+        val ranked = entries.map { entry ->
+            Triple(entry, rank(entry.candidate), splitPartOf(entry.candidate.fileName))
+        }
+        val confirmedTemplates = ranked
+            .mapNotNull { (_, _, split) -> split?.let { it.template to it.partNumber } }
+            .groupBy { it.first }
+            .filterValues { list -> list.map { it.second }.distinct().size >= 2 }
+            .keys
+
+        if (confirmedTemplates.isEmpty()) {
+            val sorted = ranked
+                .sortedWith(
+                    compareByDescending<Triple<MovieEntry, CopyRank, SplitPart?>> { it.second }
+                        .thenBy { it.first.at }
+                )
+            return TitleGroup(
+                key = key,
+                kind = TitleKind.MOVIE,
+                displayTitle = entries.minBy { it.at }.title,
+                year = year,
+                parts = sorted.map { (entry, _, _) ->
+                    TitlePart(entry.candidate.id, null, null, null, entry.candidate.sizeBytes)
+                }
             )
-            .map { it.first }
+        }
+
+        val splitRows = ranked
+            .filter { it.third?.template in confirmedTemplates }
+            .sortedWith(
+                compareBy<Triple<MovieEntry, CopyRank, SplitPart?>> { it.third!!.partNumber }
+                    .thenByDescending { it.second }
+                    .thenBy { it.first.at }
+            )
+        val fullRows = ranked
+            .filter { it.third?.template !in confirmedTemplates }
+            .sortedWith(
+                compareByDescending<Triple<MovieEntry, CopyRank, SplitPart?>> { it.second }
+                    .thenBy { it.first.at }
+            )
+        val bestSplitRank = splitRows.maxOfOrNull { it.second }
+        val bestFullRank = fullRows.maxOfOrNull { it.second }
+        val splitFirst = bestFullRank == null || (bestSplitRank != null && bestSplitRank >= bestFullRank)
+        val orderedParts = buildList {
+            if (splitFirst) {
+                splitRows.forEach { (entry, _, split) ->
+                    add(TitlePart(entry.candidate.id, null, split!!.partNumber, null, entry.candidate.sizeBytes))
+                }
+                fullRows.forEach { (entry, _, _) ->
+                    add(TitlePart(entry.candidate.id, null, null, null, entry.candidate.sizeBytes))
+                }
+            } else {
+                fullRows.forEach { (entry, _, _) ->
+                    add(TitlePart(entry.candidate.id, null, null, null, entry.candidate.sizeBytes))
+                }
+                splitRows.forEach { (entry, _, split) ->
+                    add(TitlePart(entry.candidate.id, null, split!!.partNumber, null, entry.candidate.sizeBytes))
+                }
+            }
+        }
         return TitleGroup(
             key = key,
             kind = TitleKind.MOVIE,
             displayTitle = entries.minBy { it.at }.title,
             year = year,
-            parts = sorted.map { TitlePart(it.candidate.id, null, null, null, it.candidate.sizeBytes) }
+            parts = orderedParts
         )
     }
 

@@ -765,4 +765,32 @@ class CloudWindowPlannerTest {
         assertEquals(0L, CloudWindowPlanner.readPositionBytes(30_000L, 60_000L, 0L))
         assertEquals(0L, CloudWindowPlanner.readPositionBytes(-5L, 60_000L, 10L * 1024 * 1024))
     }
+
+    @Test
+    fun activeTransferIsNotDroppedOnFirstHeadTimeout() {
+        org.junit.Assert.assertFalse(
+            CloudWindowPlanner.shouldDropRecordAfterHeadTimeout(
+                isDownloadingActive = true,
+                isDownloadingCompleted = false,
+            )
+        )
+        assertTrue(
+            CloudWindowPlanner.shouldDropRecordAfterHeadTimeout(
+                isDownloadingActive = false,
+                isDownloadingCompleted = false,
+            )
+        )
+        assertTrue(
+            CloudWindowPlanner.shouldDropRecordAfterHeadTimeout(
+                isDownloadingActive = false,
+                isDownloadingCompleted = true,
+            )
+        )
+        assertTrue(
+            CloudWindowPlanner.shouldDropRecordAfterHeadTimeout(
+                isDownloadingActive = true,
+                isDownloadingCompleted = true,
+            )
+        )
+    }
 }

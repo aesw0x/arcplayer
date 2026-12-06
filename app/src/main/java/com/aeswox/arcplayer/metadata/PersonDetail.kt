@@ -32,7 +32,8 @@ data class PersonDetail(
     val placeOfBirth: String?,
     /** The tall rendition, because the page shows a headshot far larger than the rail's. */
     val photoUrl: String?,
-    val credits: List<PersonCredit>
+    val credits: List<PersonCredit>,
+    val source: String = "tmdb"
 ) {
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -45,6 +46,7 @@ data class PersonDetail(
         put("place", placeOfBirth ?: JSONObject.NULL)
         put("photo", photoUrl ?: JSONObject.NULL)
         put("credits", JSONArray().apply { credits.forEach { put(it.toJson()) } })
+        put("source", source)
     }
 
     companion object {
@@ -78,7 +80,8 @@ data class PersonDetail(
                 deathday = obj.optString("deathday").nullIfBlank(),
                 placeOfBirth = obj.optString("place").nullIfBlank(),
                 photoUrl = obj.optString("photo").nullIfBlank(),
-                credits = credits
+                credits = credits,
+                source = obj.optString("source").ifBlank { "tmdb" }
             )
         }
     }
@@ -210,3 +213,6 @@ object TmdbPeople {
             ?: response.optJSONArray("results").objects().firstOrNull()?.optInt("id")?.takeIf { it > 0 }
     }
 }
+
+fun personDetailKey(personId: Int, source: String = "tmdb"): String =
+    if (source.isBlank() || source == "tmdb") personId.toString() else "$source:$personId"

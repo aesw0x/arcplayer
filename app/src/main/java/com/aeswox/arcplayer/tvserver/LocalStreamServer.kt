@@ -36,6 +36,8 @@ class LocalStreamServer(
     private val savePosition: (id: String, positionMs: Long, durationMs: Long) -> Boolean,
     private val openCaption: (String) -> File?,
     private val ensureArtwork: (item: TvShelfItem, kind: String) -> File?,
+    private val onActivity: () -> Unit = {},
+    private val onStreamCountChanged: (Int) -> Unit = {},
 ) : NanoHTTPD(port) {
 
     companion object {
@@ -59,7 +61,7 @@ class LocalStreamServer(
         private const val MAX_STREAMS = 2
     }
 
-    private val streams = StreamGate(MAX_STREAMS)
+    private val streams = StreamGate(MAX_STREAMS, onStreamCountChanged)
 
     override fun serve(session: IHTTPSession): Response {
         val response = try {
@@ -73,6 +75,7 @@ class LocalStreamServer(
 
     private fun route(session: IHTTPSession): Response {
         if (session.method == Method.OPTIONS) return plain(Response.Status.OK, "")
+        onActivity()
 
         val path = session.uri.trimEnd('/').ifEmpty { "/" }
         return when {
@@ -437,7 +440,7 @@ class LocalStreamServer(
         val response = newFixedLengthResponse(
             status,
             description.contentType,
-            RangeInputStream(admitted, range.start, range.endExclusive),
+            RangeInputStream(admitted, range.start, range.endExclusive, onProgress = onActivity),
             length,
         )
         response.addHeader("Accept-Ranges", "bytes")
@@ -502,7 +505,10 @@ class LocalStreamServer(
  * previous one is closed out from under its own reader — a dropped socket is what a player recovers
  * from by re-requesting, whereas two competing offset streams are not.
  */
-private class StreamGate(private val capacity: Int) {
+private class StreamGate(
+    private val capacity: Int,
+    private val onCountChanged: (Int) -> Unit = {},
+) {
 
     private val current = ConcurrentHashMap<String, ByteSource>()
 
@@ -510,6 +516,7 @@ private class StreamGate(private val capacity: Int) {
     fun admit(id: String, source: ByteSource): ByteSource? {
         val held: ByteSource
         val displaced: ByteSource?
+        val countAfter: Int
         synchronized(current) {
             if (!current.containsKey(id) && current.size >= capacity) {
                 // Refused means nobody will ever read this handle, and a descriptor left open per refused
@@ -519,8 +526,10 @@ private class StreamGate(private val capacity: Int) {
             }
             held = guard(id, source)
             displaced = current.put(id, held)
+            countAfter = current.size
         }
         displaced?.close()
+        onCountChanged(countAfter)
         return held
     }
 
@@ -531,7 +540,11 @@ private class StreamGate(private val capacity: Int) {
      */
     private fun guard(id: String, source: ByteSource): ByteSource = object : ByteSource by source {
         override fun close() {
-            current.remove(id, this)
+            val countAfter = synchronized(current) {
+                current.remove(id, this)
+                current.size
+            }
+            onCountChanged(countAfter)
             source.close()
         }
     }

@@ -27,6 +27,7 @@ fun quoted(value: String): String = "\"" + value.replace("\\", "\\\\")
 val telegramApiId = credential("TG_API_ID", "tg.api.id").toIntOrNull() ?: 0
 val telegramApiHash = credential("TG_API_HASH", "tg.api.hash")
 val tmdbApiKey = credential("TMDB_API_KEY", "tmdb.api.key")
+val tvdbApiKey = credential("TVDB_API_KEY", "tvdb.api.key")
 val releaseStorePath = signingValue("RELEASE_STORE_FILE", "storeFile")
 val releaseStorePassword = signingValue("RELEASE_STORE_PASSWORD", "storePassword")
 val releaseKeyAlias = signingValue("RELEASE_KEY_ALIAS", "keyAlias")
@@ -56,6 +57,7 @@ android {
         buildConfigField("int", "TG_API_ID", telegramApiId.toString())
         buildConfigField("String", "TG_API_HASH", quoted(telegramApiHash))
         buildConfigField("String", "TMDB_API_KEY", quoted(tmdbApiKey))
+        buildConfigField("String", "TVDB_API_KEY", quoted(tvdbApiKey))
     }
 
     splits {
@@ -122,6 +124,9 @@ android {
         compose = true
         buildConfig = true
     }
+    tasks.withType<Test>().configureEach {
+        systemProperty("runLiveTvdb", System.getProperty("runLiveTvdb") ?: "")
+    }
 }
 
 val validateReleaseInputs by tasks.registering {
@@ -182,4 +187,5 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("org.json:json:20240303")
 }

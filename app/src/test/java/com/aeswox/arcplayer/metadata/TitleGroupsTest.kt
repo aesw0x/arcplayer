@@ -274,6 +274,47 @@ class TitleGroupsTest {
     }
 
     @Test
+    fun aMovieFranchiseWithDistinctYearsStaysSeparateMovies() {
+        val groups = TitleGroups.group(
+            listOf(
+                file(1L, "Kung.Fu.Panda.2008.1080p.NF.WEB-DL.DDP5.1.Atmos.AV1-.mkv"),
+                file(2L, "Kung.Fu.Panda.2.2011.1080p.BluRay.Hindi.English.DD.5.mkv"),
+                file(3L, "Kung Fu Panda 3 (2016) 1080p Bluray AV1 (Eng Opus 7.1 - .mkv"),
+                file(4L, "Kung Fu Panda 4 2024 1080p 10bit DS4K AMZN WEBRip TAM-TEL DD.mkv")
+            ),
+            thisYear = THIS_YEAR
+        )
+
+        assertEquals(4, groups.size)
+        assertTrue(groups.all { it.kind == TitleKind.MOVIE })
+        assertEquals(
+            listOf("Kung Fu Panda", "Kung Fu Panda 2", "Kung Fu Panda 3", "Kung Fu Panda 4"),
+            groups.map { it.displayTitle }
+        )
+        assertEquals(listOf(2008, 2011, 2016, 2024), groups.map { it.year })
+    }
+
+    @Test
+    fun aYearlessMovieFranchiseStartingAtTwoBesideOriginalStaysSeparateMovies() {
+        val groups = TitleGroups.group(
+            listOf(
+                file(1L, "Toy Story.mkv"),
+                file(2L, "Toy Story 2.mkv"),
+                file(3L, "Toy Story 3.mkv"),
+                file(4L, "Toy Story 4.mkv")
+            ),
+            thisYear = THIS_YEAR
+        )
+
+        assertEquals(4, groups.size)
+        assertTrue(groups.all { it.kind == TitleKind.MOVIE })
+        assertEquals(
+            listOf("Toy Story", "Toy Story 2", "Toy Story 3", "Toy Story 4"),
+            groups.map { it.displayTitle }
+        )
+    }
+
+    @Test
     fun newestUploadDecidesWhereACardSits() {
         val candidates = listOf(file(1L, interstellar), file(2L, "Breaking Bad S01E01 Pilot 1080p.mkv"))
 
@@ -354,6 +395,95 @@ class TitleGroupsTest {
         ).single()
 
         assertEquals(4L * ONE_GB, group.sizeBytes)
+    }
+
+    @Test
+    fun splitMoviePartsWithMatchingTemplateAreOrderedAsPartsAndSeparatedFromFullCopies() {
+        val group = TitleGroups.group(
+            listOf(
+                file(1L, "Spider Man Brand New Day 2026\u00A0TRUE WEB DL 4K HDR part003 mkv", 3L * ONE_GB),
+                file(2L, "Spider Man Brand New Day 2026 1080p WEBRip 10bit mkv", 2L * ONE_GB),
+                file(3L, "Spider Man Brand New Day 2026\u00A0TRUE WEB DL 4K HDR part001 mkv", 3L * ONE_GB),
+                file(4L, "Spider Man Brand New Day 2026 720p HEVC WEBRip 10bit mkv", ONE_GB),
+                file(5L, "Spider Man Brand New Day 2026\u00A0TRUE WEB DL 4K HDR part002 mkv", 3L * ONE_GB)
+            ),
+            thisYear = THIS_YEAR
+        ).single()
+
+        assertEquals(TitleKind.MOVIE, group.kind)
+        // 4K split parts outrank the 1080p full copy, so they come first in 1 -> 2 -> 3 order,
+        // followed by the full single-file copies ranked 1080p ahead of 720p.
+        assertEquals(listOf(3L, 5L, 1L, 2L, 4L), group.parts.map { it.id })
+        assertEquals(listOf(1, 2, 3, null, null), group.parts.map { it.episode })
+    }
+
+    @Test
+    fun moviesWithPartInOfficialTitleStaySeparateAndAreNotTreatedAsSplitParts() {
+        val witchGroups = TitleGroups.group(
+            listOf(
+                file(1L, "The.Witch.Part.1.The.Subversion.2018.1080p.BluRay.mkv", 2L * ONE_GB),
+                file(2L, "The.Witch.Part.2.The.Other.One.2022.1080p.BluRay.mkv", 2L * ONE_GB)
+            ),
+            thisYear = THIS_YEAR
+        )
+        assertEquals(2, witchGroups.size)
+        assertTrue(witchGroups.all { it.kind == TitleKind.MOVIE })
+        assertTrue(witchGroups.flatMap { it.parts }.all { it.episode == null })
+
+        val duneGroups = TitleGroups.group(
+            listOf(
+                file(3L, "Dune.Part.One.2021.1080p.mkv", 2L * ONE_GB),
+                file(4L, "Dune.Part.Two.2024.1080p.mkv", 2L * ONE_GB)
+            ),
+            thisYear = THIS_YEAR
+        )
+        assertEquals(2, duneGroups.size)
+        assertTrue(duneGroups.flatMap { it.parts }.all { it.episode == null })
+    }
+
+    @Test
+    fun duplicateUploadsOfSameSplitPartDoNotBecomeFakeParts() {
+        val group = TitleGroups.group(
+            listOf(
+                file(1L, "Spider Man Brand New Day 2026 TRUE WEB DL 4K HDR part001 mkv", 3L * ONE_GB),
+                file(2L, "Spider Man Brand New Day 2026 TRUE WEB DL 4K HDR part001 mkv", 3L * ONE_GB)
+            ),
+            thisYear = THIS_YEAR
+        ).single()
+
+        assertEquals(TitleKind.MOVIE, group.kind)
+        assertTrue(group.parts.all { it.episode == null })
+    }
+
+    @Test
+    fun normalMultiQualityCopiesStayUnchanged() {
+        val group = TitleGroups.group(
+            listOf(
+                file(1L, "Arrival (2016) 720p WEBRip.mkv", ONE_GB),
+                file(2L, "Arrival (2016) 2160p 4K WEB-DL.mkv", 8L * ONE_GB),
+                file(3L, "Arrival (2016) 1080p BluRay.mkv", 4L * ONE_GB)
+            ),
+            thisYear = THIS_YEAR
+        ).single()
+
+        assertEquals(TitleKind.MOVIE, group.kind)
+        assertEquals(listOf(2L, 3L, 1L), group.parts.map { it.id })
+        assertTrue(group.parts.all { it.episode == null })
+    }
+
+    @Test
+    fun cdAndPtSplitMarkersAlsoWorkWhenTemplatesMatch() {
+        val group = TitleGroups.group(
+            listOf(
+                file(1L, "Lord.of.the.Rings.2001.1080p.BluRay.CD2.mkv", 2L * ONE_GB),
+                file(2L, "Lord.of.the.Rings.2001.1080p.BluRay.CD1.mkv", 2L * ONE_GB)
+            ),
+            thisYear = THIS_YEAR
+        ).single()
+
+        assertEquals(TitleKind.MOVIE, group.kind)
+        assertEquals(listOf(2L, 1L), group.parts.map { it.id })
+        assertEquals(listOf(1, 2), group.parts.map { it.episode })
     }
 
     private companion object {

@@ -196,11 +196,12 @@ object NextUp {
     /**
      * The caption for the part coming next.
      *
-     * An episode is named by its number, which is the only part of a series file name a viewer reads
-     * as information; anything else falls back to whatever title can be recovered from the name.
+     * Split movie parts use their part number; an episode is named by its number, and anything
+     * else falls back to whatever title can be recovered from the name.
      */
-    fun labelFor(fileName: String): String =
-        when (val guess = MediaNameParser.parse(fileName)) {
+    fun labelFor(fileName: String, splitPartNumber: Int? = null): String {
+        if (splitPartNumber != null && splitPartNumber > 0) return "Part $splitPartNumber"
+        return when (val guess = MediaNameParser.parse(fileName)) {
             is MediaGuess.Episode -> buildString {
                 guess.season?.let { append("S").append(it).append(' ') }
                 append("E").append(guess.episode)
@@ -208,4 +209,5 @@ object NextUp {
             }
             else -> guess.fallbackTitle
         }
+    }
 }

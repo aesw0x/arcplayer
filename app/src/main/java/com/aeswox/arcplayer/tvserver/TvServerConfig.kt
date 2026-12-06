@@ -57,6 +57,13 @@ object TvServerConfigStore {
             .apply()
     }
 
+    fun setEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ENABLED, enabled)
+            .apply()
+    }
+
     /** Drops the token a TV is holding, so its next request is a 401 and it goes back to pairing. */
     fun rotateToken(context: Context): String {
         val token = newToken()
@@ -104,12 +111,27 @@ object TvServerConfigStore {
  */
 object TvAddress {
 
+    private val EXCLUDED_PREFIXES = listOf(
+        "rmnet", "ccmni", "tun", "tap", "ppp", "wg", "tailscale", "utun", "dummy", "lo", "ipsec", "v4-"
+    )
+
+    internal fun rankInterface(name: String): Int? {
+        val lower = name.lowercase()
+        if (EXCLUDED_PREFIXES.any { lower.startsWith(it) }) return null
+        return when {
+            lower.startsWith("wlan") || lower.startsWith("swlan") || lower.startsWith("ap") -> 0
+            lower.startsWith("eth") || lower.startsWith("en") -> 1
+            else -> 2
+        }
+    }
+
     fun lanHost(): String? {
         val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return null
         var best: String? = null
         var bestRank = Int.MAX_VALUE
 
         for (iface in interfaces.toList()) {
+            val rank = rankInterface(iface.name) ?: continue
             // Both of these can throw for an interface that has no business being asked.
             val host = runCatching {
                 if (!iface.isUp || iface.isLoopback) return@runCatching null
@@ -119,11 +141,6 @@ object TvAddress {
                     ?.hostAddress
             }.getOrNull() ?: continue
 
-            val rank = when {
-                iface.name.startsWith("wlan") -> 0
-                iface.name.startsWith("eth") -> 1
-                else -> 2
-            }
             if (rank < bestRank) {
                 bestRank = rank
                 best = host

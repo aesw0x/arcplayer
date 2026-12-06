@@ -56,13 +56,12 @@ import com.aeswox.arcplayer.metadata.AbsoluteSeasons
 import com.aeswox.arcplayer.cloud.CloudVideoItem
 import com.aeswox.arcplayer.cloud.DownloadEntry
 import com.aeswox.arcplayer.metadata.CastMember
+import com.aeswox.arcplayer.metadata.CatalogueApi
 import com.aeswox.arcplayer.metadata.EpisodeDetail
 import com.aeswox.arcplayer.metadata.MediaLibrary
 import com.aeswox.arcplayer.metadata.PersonCredits
 import com.aeswox.arcplayer.metadata.PlayOrder
 import com.aeswox.arcplayer.metadata.TitleDetail
-import com.aeswox.arcplayer.metadata.TmdbDetails
-import com.aeswox.arcplayer.metadata.TmdbPeople
 import com.aeswox.arcplayer.metadata.formatRuntime
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -113,9 +112,19 @@ private fun TvTitleDetailContent(
     val storedCard = prefsStore.mediaCards[title.cardKey]
     val shown = remember(title, storedCard) { title.withCard(storedCard ?: title.card) }
     var attempt by remember { mutableIntStateOf(0) }
-    val detail = key(attempt) { TitleDetailFetch(shown.providerId, shown.isSeries, prefsStore) }
+    val detail = key(attempt) {
+        TitleDetailFetch(
+            shown.providerId,
+            shown.isSeries,
+            prefsStore,
+            source = shown.providerSource,
+            fallbackTitle = shown.name,
+            fallbackYear = shown.fallbackYear
+        )
+    }
     var waitExpired by remember(shown.providerId, shown.isSeries, attempt) { mutableStateOf(false) }
-    val canFetch = shown.providerId != null && BuildConfig.TMDB_API_KEY.isNotBlank()
+    val canFetch = shown.providerId != null &&
+        (BuildConfig.TMDB_API_KEY.isNotBlank() || BuildConfig.TVDB_API_KEY.isNotBlank())
     LaunchedEffect(shown.providerId, shown.isSeries, detail, attempt) {
         if (detail == null && canFetch) {
             delay(20_000)
@@ -130,6 +139,7 @@ private fun TvTitleDetailContent(
                 videoId = title.cardKey,
                 fileName = title.asker.title,
                 apiKey = BuildConfig.TMDB_API_KEY,
+                tvdbApiKey = BuildConfig.TVDB_API_KEY,
                 onFound = { id, found -> prefsStore.rememberMediaCard(id, found) },
             )
         }
@@ -138,12 +148,7 @@ private fun TvTitleDetailContent(
     val resumeByCopy = PlayOrder.positionByCopy(
         title.copySlots, title.partIds.associateWith { prefsStore.resumePositions[it] ?: 0L },
     )
-    val choice = PlayOrder.nextCopy(
-        slots = title.copySlots,
-        resumeMs = resumeByCopy,
-        lengthsMs = title.lengths,
-        lastPlayedMs = prefsStore.watchedAt,
-    )
+    val choice = title.nextPlayChoice(resumeByCopy, prefsStore.watchedAt, emptySet())
     val playFile = title.parts.firstOrNull { it.stableId == choice?.partId } ?: title.representative
     val offlineEntry = downloads[playFile.stableId]
     val cloudPlayFile = playFile as? CloudVideoItem
@@ -159,7 +164,14 @@ private fun TvTitleDetailContent(
             selectedSeason = suggestedSeason ?: seasons.firstOrNull()
         }
     }
-    val catalogued = tvEpisodeDetails(shown.providerId.takeIf { shown.isSeries }, selectedSeason, prefsStore)
+    val catalogued = tvEpisodeDetails(
+        shown.providerId.takeIf { shown.isSeries },
+        selectedSeason,
+        prefsStore,
+        source = shown.providerSource,
+        fallbackTitle = shown.name,
+        fallbackYear = shown.fallbackYear
+    )
     val visibleEpisodes = episodes.filter { it.season == selectedSeason }
     val listState = rememberLazyListState()
     val castState = rememberLazyListState()
@@ -231,12 +243,17 @@ private fun TvTitleDetailContent(
                             )
                         }
                         if (touchMode && cloudPlayFile != null) {
+                            val playPartNum = title.moviePartNumbers[cloudPlayFile.stableId]
+                            val keepSubject = if (playPartNum != null) "Part $playPartNum" else null
                             item {
                                 TvAction(
                                     when {
-                                        offlineEntry?.isComplete == true -> "Remove offline"
-                                        offlineEntry != null -> "Cancel download"
-                                        else -> "Keep offline"
+                                        offlineEntry?.isComplete == true ->
+                                            if (keepSubject != null) "Remove $keepSubject" else "Remove offline"
+                                        offlineEntry != null ->
+                                            if (keepSubject != null) "Cancel $keepSubject" else "Cancel download"
+                                        else ->
+                                            if (keepSubject != null) "Keep $keepSubject offline" else "Keep offline"
                                     },
                                     {
                                         when {
@@ -259,7 +276,13 @@ private fun TvTitleDetailContent(
                 }
             }
             item(key = "library-heading") {
-                TvDetailHeading(if (shown.isSeries) "Episodes & copies" else "Available copies")
+                TvDetailHeading(
+                    when {
+                        shown.isSeries -> "Episodes & copies"
+                        title.hasSplitParts -> "Parts"
+                        else -> "Available copies"
+                    }
+                )
             }
             if (shown.isSeries && seasons.isNotEmpty()) {
                 item(key = "seasons") {
@@ -307,6 +330,18 @@ private fun TvTitleDetailContent(
                         }
                     }
                     items(episode.files, key = { "file-${it.stableId}" }) { file ->
+                        TvDetailFile(file, resumeByCopy, prefsStore, onPlay)
+                    }
+                }
+            } else if (title.hasSplitParts) {
+                items(title.movieSplitParts.distinctBy { it.stableId }, key = { "part-${it.stableId}" }) { file ->
+                    TvDetailFile(file, resumeByCopy, prefsStore, onPlay, partNumber = title.moviePartNumbers[file.stableId])
+                }
+                if (title.movieFullCopies.isNotEmpty()) {
+                    item(key = "movie-copies-heading") {
+                        TvDetailHeading("Available copies")
+                    }
+                    items(title.movieFullCopies.distinctBy { it.stableId }, key = { "file-${it.stableId}" }) { file ->
                         TvDetailFile(file, resumeByCopy, prefsStore, onPlay)
                     }
                 }
@@ -426,21 +461,38 @@ private fun tvLibraryEpisodes(title: ShelfTitle, detail: TitleDetail?): List<TvL
 }
 
 @Composable
-private fun tvEpisodeDetails(showId: Int?, season: Int?, prefsStore: ArcPreferencesStore): List<EpisodeDetail> {
-    LaunchedEffect(showId, season, prefsStore) {
-        if (showId == null || season == null || prefsStore.episodesOf(showId, season) != null) return@LaunchedEffect
+private fun tvEpisodeDetails(
+    showId: Int?,
+    season: Int?,
+    prefsStore: ArcPreferencesStore,
+    source: String = "tmdb",
+    fallbackTitle: String? = null,
+    fallbackYear: Int? = null
+): List<EpisodeDetail> {
+    LaunchedEffect(showId, season, source, prefsStore) {
+        if (showId == null || season == null || prefsStore.episodesOf(showId, season, source) != null) {
+            return@LaunchedEffect
+        }
         val fetched = withContext(Dispatchers.IO) {
             try {
-                TmdbDetails.episodes(BuildConfig.TMDB_API_KEY, showId, season)
+                CatalogueApi.episodes(
+                    BuildConfig.TMDB_API_KEY,
+                    BuildConfig.TVDB_API_KEY,
+                    showId,
+                    season,
+                    source = source,
+                    fallbackTitle = fallbackTitle,
+                    fallbackYear = fallbackYear
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 null
             }
         }
-        if (fetched != null) prefsStore.rememberEpisodesOf(showId, season, fetched)
+        if (fetched != null) prefsStore.rememberEpisodesOf(showId, season, fetched, source = source)
     }
-    return if (season == null) emptyList() else prefsStore.episodesOf(showId, season).orEmpty()
+    return if (season == null) emptyList() else prefsStore.episodesOf(showId, season, source).orEmpty()
 }
 
 @Composable
@@ -449,9 +501,11 @@ private fun TvDetailFile(
     resumeByCopy: Map<Long, Long>,
     prefsStore: ArcPreferencesStore,
     onPlay: (Playable) -> Unit,
+    partNumber: Int? = null,
 ) {
     val resume = PlayOrder.nextCopy(listOf(listOf(file.stableId)), resumeByCopy, mapOf(file.stableId to file.durationMs))?.resumeMs ?: 0L
     val meta = listOfNotNull(
+        partNumber?.let { "Part $it" },
         file.frameHeight.takeIf { it > 0 }?.let { "${it}p" },
         file.sizeFormatted.takeIf { file.sizeBytes > 0L },
         formatRuntime((file.durationMs / 60_000).toInt()).takeIf { it.isNotBlank() },
@@ -483,7 +537,7 @@ private fun TvDetailPerson(
     onNavigate: (TvPage) -> Unit,
     onBack: () -> Unit,
 ) {
-    val cached = member.personId?.let { prefsStore.personDetail(it) }
+    val cached = member.personId?.let { prefsStore.personDetail(it, member.source) }
         ?: prefsStore.personDetails.values.firstOrNull { it.name.equals(member.name, ignoreCase = true) }
     var settled by remember(member) { mutableStateOf(cached != null) }
     var attempt by remember(member) { mutableIntStateOf(0) }
@@ -492,8 +546,13 @@ private fun TvDetailPerson(
         settled = false
         val fetched = withContext(Dispatchers.IO) {
             try {
-                val id = member.personId ?: TmdbPeople.idByName(BuildConfig.TMDB_API_KEY, member.name)
-                id?.let { TmdbPeople.person(BuildConfig.TMDB_API_KEY, it) }
+                CatalogueApi.person(
+                    BuildConfig.TMDB_API_KEY,
+                    BuildConfig.TVDB_API_KEY,
+                    member.personId,
+                    member.name,
+                    member.source
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
